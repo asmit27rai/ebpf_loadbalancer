@@ -1,0 +1,14 @@
+# Go
+/pulselb
+*.test
+*.out
+
+# Generated eBPF objects
+*.o
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
