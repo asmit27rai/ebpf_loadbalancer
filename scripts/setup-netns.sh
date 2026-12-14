@@ -77,6 +77,11 @@ create_link lb veth-lb-b2 10.10.12.1/24 backend2 veth-b2 10.10.12.2/24
 
 create_link lb veth-lb-b3 10.10.13.1/24 backend3 veth-b3 10.10.13.2/24
 
+echo "setting deterministic backend MACs"
+ip -n backend1 link set dev veth-b1 address 02:00:00:00:11:02
+ip -n backend2 link set dev veth-b2 address 02:00:00:00:12:02
+ip -n backend3 link set dev veth-b3 address 02:00:00:00:13:02
+
 echo "configuring routes"
 
 ip -n client route add default via 10.10.1.1

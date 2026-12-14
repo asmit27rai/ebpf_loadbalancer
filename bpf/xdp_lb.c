@@ -46,6 +46,98 @@ struct {
 
 } action_stats SEC(".maps");
 
+// vip key having exactly 8 bytes (vip_ip->4, vip_port->2, proto->1, reserved->1)
+struct vip_key {
+    __be32 vip_ip;
+    __be16 vip_port;
+    __u8 proto;
+    __u8 reserved;
+};
+
+// vip metadata having exactly 8 bytes (backend_start, backend_count)
+struct vip_meta {
+    __u32 backend_start;
+    __u32 backend_count;
+};
+
+// backend val having exactly 16 bytes (ip, port, mac, ifindex)
+struct backend_value {
+    __be32 ip;
+    __be16 port;
+    __u8 mac[6];
+    __u32 ifindex;
+};
+
+_Static_assert(sizeof(struct vip_key) == 8, "vip_key must be 8 bytes");
+_Static_assert(sizeof(struct vip_meta) == 8, "vip_meta must be 8 bytes");
+_Static_assert(sizeof(struct backend_value) == 16, "backend_value must be 16 bytes");
+
+#define MAX_BACKENDS 256
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, struct vip_key);
+    __type(value, struct vip_meta);
+} vip_map SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, MAX_BACKENDS);
+    __type(key, __u32);
+    __type(value, struct backend_value);
+} backend_map SEC(".maps");
+
+static __always_inline __sum16 checksum_replace4(__sum16 checksum, __be32 old_value, __be32 new_value) {
+    __u32 old_host = bpf_ntohl(old_value);
+    __u32 new_host = bpf_ntohl(new_value);
+    __u32 sum = (~bpf_ntohs(checksum)) & 0xFFFF;
+    sum += (~(old_host >> 16)) & 0xFFFF;
+    sum += (~old_host) & 0xFFFF;
+    sum += (new_host >> 16) & 0xFFFF;
+    sum += new_host & 0xFFFF;
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    return bpf_htons((__u16)(~sum));
+}
+
+// static __always_inline __sum16 checksum_replace2(__sum16 checksum,__be16 old_value,__be16 new_value) {
+//     __u32 sum = (~bpf_ntohs(checksum)) & 0xFFFF;
+//     sum += (~bpf_ntohs(old_value)) & 0xFFFF;
+//     sum += bpf_ntohs(new_value) & 0xFFFF;
+//     sum = (sum & 0xFFFF) + (sum >> 16);
+//     sum = (sum & 0xFFFF) + (sum >> 16);
+//     return bpf_htons((__u16)(~sum));
+// }
+
+static __always_inline void update_ipv4_csum(struct iphdr *iph,__be32 old_addr,__be32 new_addr) {
+    iph->check = checksum_replace4(iph->check,old_addr,new_addr);
+}
+
+static __always_inline int update_l4_csum(struct iphdr *iph,void *data_end,__be32 old_addr,__be32 new_addr) {
+    __u32 ihl_bytes = iph->ihl * 4;
+    void *l4_offset = (void *)iph + ihl_bytes;
+    if (iph->protocol == IPPROTO_TCP) {
+        struct tcphdr *tcp = l4_offset;
+        if ((void *)(tcp + 1) > data_end)
+            return -1;
+        if (tcp->doff < 5)
+            return -1;
+        if ((void *)tcp + tcp->doff * 4 > data_end)
+            return -1;
+        tcp->check = checksum_replace4(tcp->check,old_addr,new_addr);
+        return 0;
+    }
+    if (iph->protocol == IPPROTO_UDP) {
+        struct udphdr *udp = l4_offset;
+        if ((void *)(udp + 1) > data_end)
+            return -1;
+        if (udp->check == 0) return 0;
+        udp->check = checksum_replace4(udp->check,old_addr,new_addr);
+        if (udp->check == 0) udp->check = bpf_htons(0xFFFF);
+        return 0;
+    }
+    return -1;
+}
+
 // record one packet against action
 static __always_inline void record_action(
     struct xdp_md *ctx,
@@ -122,6 +214,28 @@ static __always_inline struct udphdr *parse_udphdr(struct iphdr *iph, void *data
     if ((void *)(udp + 1) > data_end)
         return NULL;
     return udp;
+}
+
+SEC("xdp")
+int xdp_checksum_test(struct xdp_md *ctx){
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end) return XDP_PASS;
+    if (bpf_ntohs(eth->h_proto) != ETH_P_IP) return XDP_PASS;
+    struct iphdr *iph = (void *)(eth + 1);
+    if ((void *)(iph + 1) > data_end) return XDP_PASS;
+    if (iph->version != 4 || iph->ihl < 5) return XDP_PASS;
+    if ((void *)iph + iph->ihl * 4 > data_end) return XDP_PASS;
+    if (bpf_ntohs(iph->frag_off) & 0x1FFF) return XDP_PASS;
+    if (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP) return XDP_PASS;
+    __be32 old_dst = iph->daddr;
+    __be32 new_dst = bpf_htonl(0x0A0A0B02);
+    if (old_dst != bpf_htonl(0x0A0A0B64)) return XDP_PASS;
+    if (update_l4_csum(iph, data_end, old_dst, new_dst) < 0) return XDP_PASS;
+    update_ipv4_csum(iph, old_dst, new_dst);
+    iph->daddr = new_dst;
+    return XDP_PASS;
 }
 
 SEC("xdp")

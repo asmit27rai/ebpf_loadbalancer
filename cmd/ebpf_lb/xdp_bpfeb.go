@@ -13,18 +13,43 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type xdpBackendValue struct {
+	_       structs.HostLayout
+	Ip      uint32
+	Port    uint16
+	Mac     [6]uint8
+	Ifindex uint32
+}
+
 type xdpPacketStats struct {
 	_       structs.HostLayout
 	Packets uint64
 	Bytes   uint64
 }
 
+type xdpVipKey struct {
+	_        structs.HostLayout
+	VipIp    uint32
+	VipPort  uint16
+	Proto    uint8
+	Reserved uint8
+}
+
+type xdpVipMeta struct {
+	_            structs.HostLayout
+	BackendStart uint32
+	BackendCount uint32
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	xdpMapActionStats = "action_stats"
-	xdpProgXdpLb      = "xdp_lb"
+	xdpMapActionStats      = "action_stats"
+	xdpMapBackendMap       = "backend_map"
+	xdpMapVipMap           = "vip_map"
+	xdpProgXdpChecksumTest = "xdp_checksum_test"
+	xdpProgXdpLb           = "xdp_lb"
 )
 
 // loadXdp returns the embedded CollectionSpec for xdp.
@@ -69,7 +94,8 @@ type xdpSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpProgramSpecs struct {
-	XdpLb *ebpf.ProgramSpec `ebpf:"xdp_lb"`
+	XdpChecksumTest *ebpf.ProgramSpec `ebpf:"xdp_checksum_test"`
+	XdpLb           *ebpf.ProgramSpec `ebpf:"xdp_lb"`
 }
 
 // xdpMapSpecs contains maps before they are loaded into the kernel.
@@ -77,6 +103,8 @@ type xdpProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpMapSpecs struct {
 	ActionStats *ebpf.MapSpec `ebpf:"action_stats"`
+	BackendMap  *ebpf.MapSpec `ebpf:"backend_map"`
+	VipMap      *ebpf.MapSpec `ebpf:"vip_map"`
 }
 
 // xdpVariableSpecs contains global variables before they are loaded into the kernel.
@@ -106,11 +134,15 @@ func (o *xdpObjects) Close() error {
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpMaps struct {
 	ActionStats *ebpf.Map `ebpf:"action_stats"`
+	BackendMap  *ebpf.Map `ebpf:"backend_map"`
+	VipMap      *ebpf.Map `ebpf:"vip_map"`
 }
 
 func (m *xdpMaps) Close() error {
 	return _XdpClose(
 		m.ActionStats,
+		m.BackendMap,
+		m.VipMap,
 	)
 }
 
@@ -124,11 +156,13 @@ type xdpVariables struct {
 //
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpPrograms struct {
-	XdpLb *ebpf.Program `ebpf:"xdp_lb"`
+	XdpChecksumTest *ebpf.Program `ebpf:"xdp_checksum_test"`
+	XdpLb           *ebpf.Program `ebpf:"xdp_lb"`
 }
 
 func (p *xdpPrograms) Close() error {
 	return _XdpClose(
+		p.XdpChecksumTest,
 		p.XdpLb,
 	)
 }

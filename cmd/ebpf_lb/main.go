@@ -18,6 +18,7 @@ func main() {
 	ifaceName := flag.String("iface", "veth-lb-c", "Network interface of XDP attachment")
 
 	mode := flag.String("mode", "best-effort", "XDP mode: best-effort, native or generic")
+    configPath := flag.String("config", "config.yaml", "Path to the config file")
     flag.Parse()
 	// linux interface index for xdp attachment
     iface, err := net.InterfaceByName(*ifaceName)
@@ -32,6 +33,11 @@ func main() {
 		log.Fatalf("loading BPF: %v", err)
     }
     defer objs.Close()
+
+    if err := loadKernelConfig(*configPath, &objs); err != nil {
+        log.Fatalf("load kernel config: %v", err)
+    }
+    log.Println("vip and backend maps populated successfully")
 
     var attachFlags link.XDPAttachFlags
 
