@@ -7,5 +7,8 @@ build: generate
 	mkdir -p bin
 	go build -o bin/ebpf_lb ./cmd/ebpf_lb
 
+test: generate
+	go test -exec sudo -v ./...
+
 clean:
-	rm -f bin/ebpf_lb
+	rm -rf bin cmd/ebpf_lb/*_bpfel.go cmd/ebpf_lb/*_bpfeb.go cmd/ebpf_lb/*.o

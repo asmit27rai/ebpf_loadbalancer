@@ -1,15 +1,25 @@
-# Go
-/epbf_lb
+# Compiled binaries
+/bin/
+/ebpf_lb
+/echo-server
+
+# Go test & coverage artifacts
 *.test
 *.out
-bin
+coverage.*
 
-# Generated eBPF objects
+# Generated eBPF objects & bpf2go bindings
 *.o
+*_bpfel.go
+*_bpfeb.go
 
-# IDE
+# Environment & logs
+.env
+*.log
+
+# Editor & OS
 .idea/
 .vscode/
-
-# OS
+*.swp
+*.swo
 .DS_Store
