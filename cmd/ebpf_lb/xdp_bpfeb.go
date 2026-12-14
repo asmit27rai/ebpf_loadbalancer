@@ -8,15 +8,22 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"structs"
 
 	"github.com/cilium/ebpf"
 )
+
+type xdpPacketStats struct {
+	_       structs.HostLayout
+	Packets uint64
+	Bytes   uint64
+}
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	xdpMapPacketCount = "packet_count"
+	xdpMapActionStats = "action_stats"
 	xdpProgXdpLb      = "xdp_lb"
 )
 
@@ -69,7 +76,7 @@ type xdpProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpMapSpecs struct {
-	PacketCount *ebpf.MapSpec `ebpf:"packet_count"`
+	ActionStats *ebpf.MapSpec `ebpf:"action_stats"`
 }
 
 // xdpVariableSpecs contains global variables before they are loaded into the kernel.
@@ -98,12 +105,12 @@ func (o *xdpObjects) Close() error {
 //
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpMaps struct {
-	PacketCount *ebpf.Map `ebpf:"packet_count"`
+	ActionStats *ebpf.Map `ebpf:"action_stats"`
 }
 
 func (m *xdpMaps) Close() error {
 	return _XdpClose(
-		m.PacketCount,
+		m.ActionStats,
 	)
 }
 

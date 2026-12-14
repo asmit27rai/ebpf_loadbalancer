@@ -1,93 +1,119 @@
 package main
 
 import (
-	"context"
-	"log"
+    "context"
+    "log"
 	"flag"
-	"net"
-	"os"
-	"os/signal"
-	"syscall"
-	"time"
-	"github.com/cilium/ebpf/link"
+    "net"
+    "os"
+    "os/signal"
+    "syscall"
+    "time"
+
+    "github.com/cilium/ebpf"
+    "github.com/cilium/ebpf/link"
 )
 
 func main() {
 	ifaceName := flag.String("iface", "veth-lb-c", "Network interface of XDP attachment")
 
 	mode := flag.String("mode", "best-effort", "XDP mode: best-effort, native or generic")
-	flag.Parse()
+    flag.Parse()
 	// linux interface index for xdp attachment
-	iface, err := net.InterfaceByName(*ifaceName)
-	if err != nil {
-		log.Fatalf("interface lookup failed: %v", err)
-	}
+    iface, err := net.InterfaceByName(*ifaceName)
+    if err != nil {
+        log.Fatalf("interface lookup failed: %v", err)
+    }
 
 	// Load BPF into the kernel
-	objs := xdpObjects{}
+    objs := xdpObjects{}
 
-	if err := loadXdpObjects(&objs, nil); err != nil {
+    if err := loadXdpObjects(&objs, nil); err != nil {
 		log.Fatalf("loading BPF: %v", err)
-	}
-	defer objs.Close()
+    }
+    defer objs.Close()
 
-	var attachFlags link.XDPAttachFlags
+    var attachFlags link.XDPAttachFlags
 
-	switch *mode {
-	case "best-effort":
-		attachFlags = 0
+    switch *mode {
+    case "best-effort":
+        attachFlags = 0
 
-	case "native":
-		attachFlags = link.XDPDriverMode
+    case "native":
+        attachFlags = link.XDPDriverMode
 
-	case "generic":
-		attachFlags = link.XDPGenericMode
+    case "generic":
+        attachFlags = link.XDPGenericMode
 
-	default:
+    default:
 		log.Fatalf("invalid XDP mode: %s", *mode)
-	}
+    }
 
 	// Attach interface witrh the xdp hook
-	xdpLink, err := link.AttachXDP(link.XDPOptions{
-		Program:   objs.XdpLb,
-		Interface: iface.Index,
-		Flags:     attachFlags,
-	})
+    xdpLink, err := link.AttachXDP(link.XDPOptions{
+        Program:   objs.XdpLb,
+        Interface: iface.Index,
+        Flags:     attachFlags,
+    })
 
-	if err != nil {
+    if err != nil {
 		log.Fatalf("attachment failed: %v", err)
-	}
+    }
 
-	defer xdpLink.Close()
+    defer xdpLink.Close()
 
-	log.Printf("Sucess")
-	log.Printf("Interface: %s", iface.Name)
-	log.Printf("Mode: %s", *mode)
+    log.Printf("PulseLB attached to %s (index %d)",iface.Name,iface.Index)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+    cpuCount, err := ebpf.PossibleCPU()
 
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+    if err != nil {
+        log.Fatalf("reading possible CPUs: %v", err)
+    }
 
-	var key uint32 = 0
+    log.Printf("Possible CPUs: %d", cpuCount)
 
-	for {
-		select {
-		case <-ctx.Done():
-			log.Println("shut down")
-			return
-		case <-ticker.C:
-			var packets uint64
-			err := objs.PacketCount.Lookup(&key, &packets)
-			if err != nil {
-				log.Printf("map lookup failed: %v", err)
-				continue
-			}
-			log.Printf(
-				"total packets received: %d",
-				packets,
-			)
-		}
-	}
+    ctx, stop := signal.NotifyContext(
+        context.Background(),
+        os.Interrupt,
+        syscall.SIGTERM,
+    )
+
+    defer stop()
+
+    previous, err := readSnapshot(objs.ActionStats, cpuCount)
+
+    if err != nil {
+        log.Fatalf("initial metrics read failed: %v", err)
+    }
+    lastRead := time.Now()
+    ticker := time.NewTicker(time.Second)
+    defer ticker.Stop()
+    log.Println("live metrics started")
+
+    for {
+        select {
+        case <-ctx.Done():
+            log.Println("Stopping.")
+            return
+
+        case now := <-ticker.C:
+            current, err := readSnapshot(
+                objs.ActionStats,
+                cpuCount,
+            )
+            if err != nil {
+                log.Printf("metrics read failed: %v", err)
+                continue
+            }
+
+            elapsed := now.Sub(lastRead)
+            calculateRates(
+                previous,
+                current,
+                elapsed,
+            )
+            previous = current
+            lastRead = now
+        }
+    }
 }
