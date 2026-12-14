@@ -1,7 +1,8 @@
 # Go
-/pulselb
+/epbf_lb
 *.test
 *.out
+bin
 
 # Generated eBPF objects
 *.o
