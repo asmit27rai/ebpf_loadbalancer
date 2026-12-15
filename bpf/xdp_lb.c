@@ -11,6 +11,38 @@
 #define MAX_BACKENDS     255
 #define CLIENT_TX_SLOT   255
 
+#define MAGLEV_SIZE 65537
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, MAGLEV_SIZE);
+    __type(key, __u32);
+    __type(value, __u32);
+} maglev_A SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, MAGLEV_SIZE);
+    __type(key, __u32);
+    __type(value, __u32);
+} maglev_B SEC(".maps");
+
+// 0 = A active, 1 = B active
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} active_table_idx SEC(".maps");
+
+// 1 = healthy, 0 = unhealthy
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 256);
+    __type(key, __u32);
+    __type(value, __u32);
+} backend_health SEC(".maps");
+
 struct vlan_hdr_local {
     __be16 tci; // VLAN ID and priority information
     __be16 encapsulated_proto; // VLAN's actual protocol like IPv4
@@ -356,6 +388,21 @@ static __always_inline __u8 next_tcp_state(struct tcphdr *tcp, __u8 cur_state) {
     return cur_state;
 }
 
+static __always_inline int is_backend_healthy(__u32 backend_id) {
+    __u32 *healthy = bpf_map_lookup_elem(&backend_health, &backend_id);
+    return healthy && *healthy == 1;
+}
+
+static __always_inline __u32 *get_active_maglev_slot(__u32 slot) {
+    __u32 zero = 0;
+    __u32 *active = bpf_map_lookup_elem(&active_table_idx, &zero);
+    if (!active) return NULL;
+    __u32 table_idx = *active;
+    if (table_idx == 0) return bpf_map_lookup_elem(&maglev_A, &slot);
+    if (table_idx == 1) return bpf_map_lookup_elem(&maglev_B, &slot);
+    return NULL;
+}
+
 static __always_inline int forward_to_backend(struct xdp_md *ctx,struct ethhdr *eth,struct iphdr *iph,struct tcphdr *tcp,struct vip_meta *vip) {
     void *data_end = (void *)(long)ctx->data_end;
     if (!vip || vip->backend_count == 0) return XDP_PASS;
@@ -377,19 +424,27 @@ static __always_inline int forward_to_backend(struct xdp_md *ctx,struct ethhdr *
     int is_new_syn = (tcp->syn && !tcp->ack);
     struct conntrack_value *ct = bpf_map_lookup_elem(&conntrack_map, &ct_key);
 
-    if (ct && !is_new_syn && ct->tcp_state != CT_CLOSED) {
+    if (ct && !is_new_syn && ct->tcp_state != CT_CLOSED && is_backend_healthy(ct->backend_id)) {
         backend_id = ct->backend_id;
         ct->last_seen_ns = now_ns;
         ct->tcp_state = next_tcp_state(tcp, ct->tcp_state);
     } else {
-        backend_id = vip->backend_start + (flow_hash(iph, tcp->source, tcp->dest) % vip->backend_count);
+        __u32 hash = flow_hash(iph, tcp->source, tcp->dest);
+        __u32 slot = hash % MAGLEV_SIZE;
+        __u32 *selected_backend = get_active_maglev_slot(slot);
+        if (!selected_backend) return XDP_DROP;
+        backend_id = *selected_backend;
+        if (backend_id < vip->backend_start || backend_id >= vip->backend_start + vip->backend_count) return XDP_DROP;
+        if (!is_backend_healthy(backend_id)) return XDP_DROP;
         struct conntrack_value new_ct = {
             .last_seen_ns = now_ns,
             .backend_id = backend_id,
             .tcp_state = next_tcp_state(tcp, CT_NEW),
             .pad = {0, 0, 0},
         };
-        bpf_map_update_elem(&conntrack_map, &ct_key, &new_ct, BPF_ANY);
+        if (bpf_map_update_elem(&conntrack_map, &ct_key, &new_ct, BPF_ANY) < 0) {
+            return XDP_DROP;
+        }
     }
 
     struct backend_value *backend = bpf_map_lookup_elem(&backend_map, &backend_id);
@@ -510,6 +565,10 @@ int xdp_lb(struct xdp_md *ctx) {
     if (hdr.ip->protocol == IPPROTO_TCP) {
         hdr.tcp = parse_tcphdr(hdr.ip, data_end);
         if (!hdr.tcp) return record_and_return(ctx, XDP_PASS);
+        int rev_verdict = reverse_forward(
+            ctx, hdr.eth, hdr.ip, hdr.tcp
+        );
+        if (rev_verdict >= 0) return record_and_return(ctx, rev_verdict);
         struct vip_key vkey = {
             .vip_ip = hdr.ip->daddr,
             .vip_port = hdr.tcp->dest,
@@ -521,8 +580,6 @@ int xdp_lb(struct xdp_md *ctx) {
             int verdict = forward_to_backend(ctx, hdr.eth, hdr.ip, hdr.tcp, vip);
             return record_and_return(ctx, verdict);
         }
-        int rev_verdict = reverse_forward(ctx, hdr.eth, hdr.ip, hdr.tcp);
-        if (rev_verdict >= 0) return record_and_return(ctx, rev_verdict);
         return record_and_return(ctx, XDP_PASS);
     }
 

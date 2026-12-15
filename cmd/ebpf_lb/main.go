@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/asmit27rai/ebpf_lb/pkg/controlplane"
+	"github.com/asmit27rai/ebpf_lb/pkg/health"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
@@ -42,11 +44,11 @@ func main() {
 	}
 	defer objs.Close()
 
-	backendIfaces, err := loadKernelConfig(*configPath, &objs, clientIface)
+	backendIfaces, healthTargets, err := loadKernelConfig(*configPath, &objs, clientIface)
 	if err != nil {
 		log.Fatalf("load kernel config: %v", err)
 	}
-	log.Println("vip, backend, tx_ports, and LB MAC maps populated successfully")
+	log.Println("vip, backend, tx_ports, maglev, and health maps fetched successfully")
 
 	var attachFlags link.XDPAttachFlags
 	switch *mode {
@@ -97,6 +99,28 @@ func main() {
 		syscall.SIGTERM,
 	)
 	defer stop()
+
+	checker := health.NewChecker(healthTargets, 3, 2, 500*time.Millisecond)
+	go checker.Run(ctx, time.Second, func(healthy []health.Target) {
+		if err := syncBackendHealth(objs.BackendHealth, healthTargets, healthy); err != nil {
+			log.Printf("sync backend_health failed: %v", err)
+			return
+		}
+		if len(healthy) == 0 {
+			log.Printf("all backends unhealthy")
+			return
+		}
+		slotIDs, err := buildMaglevSlotIDs(healthy)
+		if err != nil {
+			log.Printf("rebuild Maglev failed: %v", err)
+			return
+		}
+		if err := controlplane.PublishMaglev(objs.MaglevA, objs.MaglevB, objs.ActiveTableIdx, slotIDs); err != nil {
+			log.Printf("atomic maglev swap failed: %v", err)
+			return
+		}
+		log.Printf("atomic Maglev swap complete -> active backends is [%s]", health.FormatNames(healthy))
+	})
 
 	previous, err := readSnapshot(objs.ActionStats, cpuCount)
 	if err != nil {

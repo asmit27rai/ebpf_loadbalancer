@@ -88,9 +88,13 @@ type xdpVipMeta struct {
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	xdpMapActionStats      = "action_stats"
+	xdpMapActiveTableIdx   = "active_table_idx"
+	xdpMapBackendHealth    = "backend_health"
 	xdpMapBackendMap       = "backend_map"
 	xdpMapConntrackMap     = "conntrack_map"
 	xdpMapLbClientMacMap   = "lb_client_mac_map"
+	xdpMapMaglevA          = "maglev_A"
+	xdpMapMaglevB          = "maglev_B"
 	xdpMapReverseMap       = "reverse_map"
 	xdpMapTxPorts          = "tx_ports"
 	xdpMapVipMap           = "vip_map"
@@ -149,9 +153,13 @@ type xdpProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpMapSpecs struct {
 	ActionStats    *ebpf.MapSpec `ebpf:"action_stats"`
+	ActiveTableIdx *ebpf.MapSpec `ebpf:"active_table_idx"`
+	BackendHealth  *ebpf.MapSpec `ebpf:"backend_health"`
 	BackendMap     *ebpf.MapSpec `ebpf:"backend_map"`
 	ConntrackMap   *ebpf.MapSpec `ebpf:"conntrack_map"`
 	LbClientMacMap *ebpf.MapSpec `ebpf:"lb_client_mac_map"`
+	MaglevA        *ebpf.MapSpec `ebpf:"maglev_A"`
+	MaglevB        *ebpf.MapSpec `ebpf:"maglev_B"`
 	ReverseMap     *ebpf.MapSpec `ebpf:"reverse_map"`
 	TxPorts        *ebpf.MapSpec `ebpf:"tx_ports"`
 	VipMap         *ebpf.MapSpec `ebpf:"vip_map"`
@@ -184,9 +192,13 @@ func (o *xdpObjects) Close() error {
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpMaps struct {
 	ActionStats    *ebpf.Map `ebpf:"action_stats"`
+	ActiveTableIdx *ebpf.Map `ebpf:"active_table_idx"`
+	BackendHealth  *ebpf.Map `ebpf:"backend_health"`
 	BackendMap     *ebpf.Map `ebpf:"backend_map"`
 	ConntrackMap   *ebpf.Map `ebpf:"conntrack_map"`
 	LbClientMacMap *ebpf.Map `ebpf:"lb_client_mac_map"`
+	MaglevA        *ebpf.Map `ebpf:"maglev_A"`
+	MaglevB        *ebpf.Map `ebpf:"maglev_B"`
 	ReverseMap     *ebpf.Map `ebpf:"reverse_map"`
 	TxPorts        *ebpf.Map `ebpf:"tx_ports"`
 	VipMap         *ebpf.Map `ebpf:"vip_map"`
@@ -195,9 +207,13 @@ type xdpMaps struct {
 func (m *xdpMaps) Close() error {
 	return _XdpClose(
 		m.ActionStats,
+		m.ActiveTableIdx,
+		m.BackendHealth,
 		m.BackendMap,
 		m.ConntrackMap,
 		m.LbClientMacMap,
+		m.MaglevA,
+		m.MaglevB,
 		m.ReverseMap,
 		m.TxPorts,
 		m.VipMap,

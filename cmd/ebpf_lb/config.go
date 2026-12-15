@@ -4,6 +4,10 @@ import (
 	"net"
 	"os"
 	"fmt"
+
+	"github.com/asmit27rai/ebpf_lb/pkg/controlplane"
+	"github.com/asmit27rai/ebpf_lb/pkg/health"
+	"github.com/asmit27rai/ebpf_lb/pkg/maglev"
 	"github.com/cilium/ebpf"
 	"gopkg.in/yaml.v3"
 )
@@ -153,23 +157,80 @@ func populateClientReturnConfig(objs *xdpObjects, clientIface *net.Interface) er
 	return nil
 }
 
-func loadKernelConfig(path string,objs *xdpObjects,clientIface *net.Interface,) ([]*net.Interface, error) {
-	if err := validateMapStructLayouts(); err != nil {
+func buildMaglevSlotIDs(targets []health.Target) ([]uint32, error) {
+	names := make([]string, 0, len(targets))
+	nameToID := make(map[string]uint32, len(targets))
+	for _, t := range targets {
+		names = append(names, t.Name)
+		nameToID[t.Name] = t.ID
+	}
+	table, err := maglev.New(names, controlplane.MaglevSize)
+	if err != nil {
 		return nil, err
+	}
+	slots := table.Slots()
+	slotIDs := make([]uint32, len(slots))
+	for i, name := range slots {
+		slotIDs[i] = nameToID[name]
+	}
+	return slotIDs, nil
+}
+
+func syncBackendHealth(healthMap *ebpf.Map, all, healthy []health.Target) error {
+	isUp := make(map[uint32]bool, len(healthy))
+	for _, t := range healthy {
+		isUp[t.ID] = true
+	}
+	for _, t := range all {
+		key := t.ID
+		val := uint32(0)
+		if isUp[t.ID] {
+			val = 1
+		}
+		if err := healthMap.Update(&key, &val, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("update backend_health[%d]: %w", t.ID, err)
+		}
+	}
+	return nil
+}
+
+func loadKernelConfig(path string, objs *xdpObjects, clientIface *net.Interface) ([]*net.Interface, []health.Target, error) {
+	if err := validateMapStructLayouts(); err != nil {
+		return nil, nil, err
 	}
 	cfg, err := loadConfig(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	backendIfaces, err := populateBackendMap(objs.BackendMap, objs.TxPorts, cfg.Backends)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := populateVIPMap(objs.VipMap, cfg.VIPs); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := populateClientReturnConfig(objs, clientIface); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return backendIfaces, nil
+
+	targets := make([]health.Target, 0, len(cfg.Backends))
+	for _, b := range cfg.Backends {
+		targets = append(targets, health.Target{
+			ID:   b.ID,
+			Name: fmt.Sprintf("backend-%d-%s:%d", b.ID, b.IP, b.Port),
+			URL:  fmt.Sprintf("http://%s:%d/health", b.IP, b.Port),
+		})
+	}
+	if err := syncBackendHealth(objs.BackendHealth, targets, targets); err != nil {
+		return nil, nil, err
+	}
+	slotIDs, err := buildMaglevSlotIDs(targets)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build Maglev table: %w", err)
+	}
+	if err := controlplane.InitializeMaglev(objs.MaglevA, objs.ActiveTableIdx, slotIDs); err != nil {
+		return nil, nil, fmt.Errorf("initialize Maglev kernel maps: %w", err)
+	}
+
+	return backendIfaces, targets, nil
 }
