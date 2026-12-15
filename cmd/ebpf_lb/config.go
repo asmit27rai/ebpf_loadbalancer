@@ -52,26 +52,31 @@ func protocolNumber(protocol string) (uint8, error) {
 	}
 }
 
-func populateBackendMap(m *ebpf.Map,backends []BackendConfig,) error {
+func populateBackendMap(backendMap *ebpf.Map,txPorts *ebpf.Map,backends []BackendConfig,) ([]*net.Interface, error) {
+	seenIfaces := make(map[string]bool)
+	var backendIfaces []*net.Interface
 	for _, backend := range backends {
-		if backend.ID >= 256 {
-			return fmt.Errorf("backend ID %d passed map capacity", backend.ID)
+		if backend.ID >= maxBackends {
+			return nil, fmt.Errorf("backend ID %d passed map capacity (%d)", backend.ID, maxBackends)
 		}
 		ip := net.ParseIP(backend.IP)
 		ipValue, err := ipv4ToUint32(ip)
 		if err != nil {
-			return fmt.Errorf("backend %d IP: %w", backend.ID, err)
+			return nil, fmt.Errorf("backend %d IP: %w", backend.ID, err)
 		}
 		mac, err := net.ParseMAC(backend.MAC)
 		if err != nil || len(mac) != 6 {
-			return fmt.Errorf("backend %d has invalid MAC", backend.ID)
+			return nil, fmt.Errorf("backend %d has invalid MAC", backend.ID)
 		}
 		if backend.Port == 0 {
-			return fmt.Errorf("backend %d has invalid port", backend.ID)
+			return nil, fmt.Errorf("backend %d has invalid port", backend.ID)
 		}
 		iface, err := net.InterfaceByName(backend.Interface)
 		if err != nil {
-			return fmt.Errorf("backend %d interface %s: %w",backend.ID, backend.Interface, err)
+			return nil, fmt.Errorf("backend %d interface %s: %w", backend.ID, backend.Interface, err)
+		}
+		if len(iface.HardwareAddr) != 6 {
+			return nil, fmt.Errorf("backend %d interface %s has invalid MAC length %d", backend.ID, backend.Interface, len(iface.HardwareAddr))
 		}
 		value := backendValue{
 			IP:      ipValue,
@@ -79,12 +84,21 @@ func populateBackendMap(m *ebpf.Map,backends []BackendConfig,) error {
 			Ifindex: uint32(iface.Index),
 		}
 		copy(value.MAC[:], mac)
+		copy(value.LBMAC[:], iface.HardwareAddr)
 		key := backend.ID
-		if err := m.Update(&key, &value, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("update backend %d: %w", backend.ID, err)
+		if err := backendMap.Update(&key, &value, ebpf.UpdateAny); err != nil {
+			return nil, fmt.Errorf("update backend %d: %w", backend.ID, err)
+		}
+		ifindex := uint32(iface.Index)
+		if err := txPorts.Update(&key, &ifindex, ebpf.UpdateAny); err != nil {
+			return nil, fmt.Errorf("update tx_ports for backend %d (%s): %w", backend.ID, iface.Name, err)
+		}
+		if !seenIfaces[iface.Name] {
+			seenIfaces[iface.Name] = true
+			backendIfaces = append(backendIfaces, iface)
 		}
 	}
-	return nil
+	return backendIfaces, nil
 }
 
 func populateVIPMap(m *ebpf.Map, vips []VIPConfig) error {
@@ -100,8 +114,9 @@ func populateVIPMap(m *ebpf.Map, vips []VIPConfig) error {
 		if vip.Port == 0 || vip.BackendCount == 0 {
 			return fmt.Errorf("vip %s has invalid count", vip.IP)
 		}
-		if vip.BackendStart+vip.BackendCount > 256 {
-			return fmt.Errorf("vip %s backend range [%d, %d) exceeds max capacity 256",vip.IP, vip.BackendStart, vip.BackendStart+vip.BackendCount)
+		if vip.BackendStart+vip.BackendCount > maxBackends {
+			return fmt.Errorf("vip %s backend range [%d, %d) exceeds max capacity %d",
+				vip.IP, vip.BackendStart, vip.BackendStart+vip.BackendCount, maxBackends)
 		}
 		key := vipKey{
 			VIPIP:    ipValue,
@@ -120,19 +135,41 @@ func populateVIPMap(m *ebpf.Map, vips []VIPConfig) error {
 	return nil
 }
 
-func loadKernelConfig(path string,objs *xdpObjects) error {
+func populateClientReturnConfig(objs *xdpObjects, clientIface *net.Interface) error {
+	if len(clientIface.HardwareAddr) != 6 {
+		return fmt.Errorf("client interface %s has invalid MAC length %d", clientIface.Name, len(clientIface.HardwareAddr))
+	}
+	var lbMAC macValue
+	copy(lbMAC.Bytes[:], clientIface.HardwareAddr)
+	zero := uint32(0)
+	if err := objs.LbClientMacMap.Update(&zero, &lbMAC, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("update lb_client_mac_map: %w", err)
+	}
+	clientSlot := uint32(clientTxSlot)
+	clientIfindex := uint32(clientIface.Index)
+	if err := objs.TxPorts.Update(&clientSlot, &clientIfindex, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("update tx_ports client slot %d: %w", clientSlot, err)
+	}
+	return nil
+}
+
+func loadKernelConfig(path string,objs *xdpObjects,clientIface *net.Interface,) ([]*net.Interface, error) {
 	if err := validateMapStructLayouts(); err != nil {
-		return err
+		return nil, err
 	}
 	cfg, err := loadConfig(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := populateBackendMap(objs.BackendMap, cfg.Backends); err != nil {
-		return err
+	backendIfaces, err := populateBackendMap(objs.BackendMap, objs.TxPorts, cfg.Backends)
+	if err != nil {
+		return nil, err
 	}
 	if err := populateVIPMap(objs.VipMap, cfg.VIPs); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	if err := populateClientReturnConfig(objs, clientIface); err != nil {
+		return nil, err
+	}
+	return backendIfaces, nil
 }

@@ -14,17 +14,41 @@ import (
 )
 
 type xdpBackendValue struct {
-	_       structs.HostLayout
-	Ip      uint32
-	Port    uint16
-	Mac     [6]uint8
-	Ifindex uint32
+	_        structs.HostLayout
+	Ip       uint32
+	Port     uint16
+	Mac      [6]uint8
+	Ifindex  uint32
+	LbMac    [6]uint8
+	Reserved uint16
+}
+
+type xdpMacValue struct {
+	_     structs.HostLayout
+	Bytes [6]uint8
 }
 
 type xdpPacketStats struct {
 	_       structs.HostLayout
 	Packets uint64
 	Bytes   uint64
+}
+
+type xdpReverseKey struct {
+	_           structs.HostLayout
+	BackendIp   uint32
+	ClientIp    uint32
+	BackendPort uint16
+	ClientPort  uint16
+	Proto       uint8
+	Reserved    [3]uint8
+}
+
+type xdpReverseValue struct {
+	_         structs.HostLayout
+	VipIp     uint32
+	VipPort   uint16
+	ClientMac [6]uint8
 }
 
 type xdpVipKey struct {
@@ -47,6 +71,9 @@ type xdpVipMeta struct {
 const (
 	xdpMapActionStats      = "action_stats"
 	xdpMapBackendMap       = "backend_map"
+	xdpMapLbClientMacMap   = "lb_client_mac_map"
+	xdpMapReverseMap       = "reverse_map"
+	xdpMapTxPorts          = "tx_ports"
 	xdpMapVipMap           = "vip_map"
 	xdpProgXdpChecksumTest = "xdp_checksum_test"
 	xdpProgXdpLb           = "xdp_lb"
@@ -102,9 +129,12 @@ type xdpProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpMapSpecs struct {
-	ActionStats *ebpf.MapSpec `ebpf:"action_stats"`
-	BackendMap  *ebpf.MapSpec `ebpf:"backend_map"`
-	VipMap      *ebpf.MapSpec `ebpf:"vip_map"`
+	ActionStats    *ebpf.MapSpec `ebpf:"action_stats"`
+	BackendMap     *ebpf.MapSpec `ebpf:"backend_map"`
+	LbClientMacMap *ebpf.MapSpec `ebpf:"lb_client_mac_map"`
+	ReverseMap     *ebpf.MapSpec `ebpf:"reverse_map"`
+	TxPorts        *ebpf.MapSpec `ebpf:"tx_ports"`
+	VipMap         *ebpf.MapSpec `ebpf:"vip_map"`
 }
 
 // xdpVariableSpecs contains global variables before they are loaded into the kernel.
@@ -133,15 +163,21 @@ func (o *xdpObjects) Close() error {
 //
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpMaps struct {
-	ActionStats *ebpf.Map `ebpf:"action_stats"`
-	BackendMap  *ebpf.Map `ebpf:"backend_map"`
-	VipMap      *ebpf.Map `ebpf:"vip_map"`
+	ActionStats    *ebpf.Map `ebpf:"action_stats"`
+	BackendMap     *ebpf.Map `ebpf:"backend_map"`
+	LbClientMacMap *ebpf.Map `ebpf:"lb_client_mac_map"`
+	ReverseMap     *ebpf.Map `ebpf:"reverse_map"`
+	TxPorts        *ebpf.Map `ebpf:"tx_ports"`
+	VipMap         *ebpf.Map `ebpf:"vip_map"`
 }
 
 func (m *xdpMaps) Close() error {
 	return _XdpClose(
 		m.ActionStats,
 		m.BackendMap,
+		m.LbClientMacMap,
+		m.ReverseMap,
+		m.TxPorts,
 		m.VipMap,
 	)
 }

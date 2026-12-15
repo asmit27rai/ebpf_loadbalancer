@@ -1,125 +1,129 @@
 package main
 
 import (
-    "context"
-    "log"
+	"context"
+	"log"
+	"errors"
 	"flag"
-    "net"
-    "os"
-    "os/signal"
-    "syscall"
-    "time"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-    "github.com/cilium/ebpf"
-    "github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/rlimit"
 )
 
 func main() {
 	ifaceName := flag.String("iface", "veth-lb-c", "Network interface of XDP attachment")
 
 	mode := flag.String("mode", "best-effort", "XDP mode: best-effort, native or generic")
-    configPath := flag.String("config", "config.yaml", "Path to the config file")
-    flag.Parse()
-	// linux interface index for xdp attachment
-    iface, err := net.InterfaceByName(*ifaceName)
-    if err != nil {
-        log.Fatalf("interface lookup failed: %v", err)
-    }
+	configPath := flag.String("config", "config.yaml", "Path to the config file")
+	flag.Parse()
+	if err := rlimit.RemoveMemlock(); err != nil {
+		log.Fatalf("removing memlock rlimit failed: %v", err)
+	}
+	clientIface, err := net.InterfaceByName(*ifaceName)
+	if err != nil {
+		log.Fatalf("interface lookup failed: %v", err)
+	}
 
 	// Load BPF into the kernel
-    objs := xdpObjects{}
+	objs := xdpObjects{}
 
-    if err := loadXdpObjects(&objs, nil); err != nil {
+	if err := loadXdpObjects(&objs, nil); err != nil {
+		var ve *ebpf.VerifierError
+		if errors.As(err, &ve) {
+			log.Fatalf("bpf verifier error:\n%+v", ve)
+		}
 		log.Fatalf("loading BPF: %v", err)
-    }
-    defer objs.Close()
+	}
+	defer objs.Close()
 
-    if err := loadKernelConfig(*configPath, &objs); err != nil {
-        log.Fatalf("load kernel config: %v", err)
-    }
-    log.Println("vip and backend maps populated successfully")
+	backendIfaces, err := loadKernelConfig(*configPath, &objs, clientIface)
+	if err != nil {
+		log.Fatalf("load kernel config: %v", err)
+	}
+	log.Println("vip, backend, tx_ports, and LB MAC maps populated successfully")
 
-    var attachFlags link.XDPAttachFlags
-
-    switch *mode {
-    case "best-effort":
-        attachFlags = 0
-
-    case "native":
-        attachFlags = link.XDPDriverMode
-
-    case "generic":
-        attachFlags = link.XDPGenericMode
-
-    default:
+	var attachFlags link.XDPAttachFlags
+	switch *mode {
+	case "best-effort":
+		attachFlags = 0
+	case "native":
+		attachFlags = link.XDPDriverMode
+	case "generic":
+		attachFlags = link.XDPGenericMode
+	default:
 		log.Fatalf("invalid XDP mode: %s", *mode)
-    }
+	}
 
-	// Attach interface witrh the xdp hook
-    xdpLink, err := link.AttachXDP(link.XDPOptions{
-        Program:   objs.XdpLb,
-        Interface: iface.Index,
-        Flags:     attachFlags,
-    })
+	attachTargets := []*net.Interface{clientIface}
+	for _, bIface := range backendIfaces {
+		if bIface.Index != clientIface.Index {
+			attachTargets = append(attachTargets, bIface)
+		}
+	}
+	var links []link.Link
+	defer func() {
+		for _, l := range links {
+			_ = l.Close()
+		}
+	}()
+	for _, target := range attachTargets {
+		l, err := link.AttachXDP(link.XDPOptions{
+			Program:   objs.XdpLb,
+			Interface: target.Index,
+			Flags:     attachFlags,
+		})
+		if err != nil {
+			log.Fatalf("XDP attach failed on %s (index %d): %v", target.Name, target.Index, err)
+		}
+		links = append(links, l)
+		log.Printf("PulseLB XDP attached to %s (index %d, mode=%s)", target.Name, target.Index, *mode)
+	}
 
-    if err != nil {
-		log.Fatalf("attachment failed: %v", err)
-    }
+	cpuCount, err := ebpf.PossibleCPU()
+	if err != nil {
+		log.Fatalf("reading possible CPUs: %v", err)
+	}
+	log.Printf("Possible CPUs: %d", cpuCount)
 
-    defer xdpLink.Close()
+	ctx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stop()
 
-    log.Printf("PulseLB attached to %s (index %d)",iface.Name,iface.Index)
+	previous, err := readSnapshot(objs.ActionStats, cpuCount)
+	if err != nil {
+		log.Fatalf("initial metrics read failed: %v", err)
+	}
+	lastRead := time.Now()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	log.Println("live metrics started")
 
-    cpuCount, err := ebpf.PossibleCPU()
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Stopping and detaching.")
+			return
 
-    if err != nil {
-        log.Fatalf("reading possible CPUs: %v", err)
-    }
+		case now := <-ticker.C:
+			current, err := readSnapshot(objs.ActionStats, cpuCount)
+			if err != nil {
+				log.Printf("metrics read failed: %v", err)
+				continue
+			}
 
-    log.Printf("Possible CPUs: %d", cpuCount)
-
-    ctx, stop := signal.NotifyContext(
-        context.Background(),
-        os.Interrupt,
-        syscall.SIGTERM,
-    )
-
-    defer stop()
-
-    previous, err := readSnapshot(objs.ActionStats, cpuCount)
-
-    if err != nil {
-        log.Fatalf("initial metrics read failed: %v", err)
-    }
-    lastRead := time.Now()
-    ticker := time.NewTicker(time.Second)
-    defer ticker.Stop()
-    log.Println("live metrics started")
-
-    for {
-        select {
-        case <-ctx.Done():
-            log.Println("Stopping.")
-            return
-
-        case now := <-ticker.C:
-            current, err := readSnapshot(
-                objs.ActionStats,
-                cpuCount,
-            )
-            if err != nil {
-                log.Printf("metrics read failed: %v", err)
-                continue
-            }
-
-            elapsed := now.Sub(lastRead)
-            calculateRates(
-                previous,
-                current,
-                elapsed,
-            )
-            previous = current
-            lastRead = now
-        }
-    }
+			elapsed := now.Sub(lastRead)
+			calculateRates(previous, current, elapsed)
+			previous = current
+			lastRead = now
+		}
+	}
 }

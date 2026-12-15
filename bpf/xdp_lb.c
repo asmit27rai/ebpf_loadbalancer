@@ -8,6 +8,9 @@
 #define ETH_P_8021Q  0x8100
 #define ETH_P_8021AD 0x88A8
 
+#define MAX_BACKENDS     255
+#define CLIENT_TX_SLOT   255
+
 struct vlan_hdr_local {
     __be16 tci; // VLAN ID and priority information
     __be16 encapsulated_proto; // VLAN's actual protocol like IPv4
@@ -20,7 +23,7 @@ struct packet_headers {
     struct udphdr *udp;
 };
 
-// Packet map for counter 
+// Packet map for counter
 enum action {
     ACTION_PASS = 0,
     ACTION_DROP = 1,
@@ -41,7 +44,7 @@ struct {
     __uint(max_entries, ACTION_MAX);
 
     __type(key, __u32);
-    // xdp entry here
+     // xdp entry here
     __type(value, struct packet_stats);
 
 } action_stats SEC(".maps");
@@ -66,13 +69,38 @@ struct backend_value {
     __be16 port;
     __u8 mac[6];
     __u32 ifindex;
+    __u8 lb_mac[6];
+    __u16 reserved;
+};
+
+// reverse NAT key having exactly 16 bytes with zero hidden padding (4B -> 4B -> 2B -> 2B -> 1B -> 3B)
+struct reverse_key {
+    __be32 backend_ip;
+    __be32 client_ip;
+    __be16 backend_port;
+    __be16 client_port;
+    __u8 proto;
+    __u8 reserved[3];
+};
+
+// reverse nat value having exactly 12 bytes with zero hidden padding
+struct reverse_value {
+    __be32 vip_ip;
+    __be16 vip_port;
+    __u8 client_mac[6];
+};
+
+struct mac_value {
+    __u8 bytes[6];
 };
 
 _Static_assert(sizeof(struct vip_key) == 8, "vip_key must be 8 bytes");
 _Static_assert(sizeof(struct vip_meta) == 8, "vip_meta must be 8 bytes");
-_Static_assert(sizeof(struct backend_value) == 16, "backend_value must be 16 bytes");
+_Static_assert(sizeof(struct backend_value) == 24, "backend_value must be 24 bytes");
+_Static_assert(sizeof(struct reverse_key) == 16, "reverse_key must be 16 bytes");
+_Static_assert(sizeof(struct reverse_value) == 12, "reverse_value must be 12 bytes");
+_Static_assert(sizeof(struct mac_value) == 6, "mac_value must be 6 bytes");
 
-#define MAX_BACKENDS 256
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1024);
@@ -81,10 +109,32 @@ struct {
 } vip_map SEC(".maps");
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, MAX_BACKENDS);
+    __uint(max_entries, 256);
     __type(key, __u32);
     __type(value, struct backend_value);
 } backend_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_DEVMAP);
+    __uint(max_entries, 256);
+    __type(key, __u32);
+    __type(value, __u32);
+} tx_ports SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct reverse_key);
+    __type(value, struct reverse_value);
+} reverse_map SEC(".maps");
+
+// Stores lb's own client facing interface MAC
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct mac_value);
+} lb_client_mac_map SEC(".maps");
 
 static __always_inline __sum16 checksum_replace4(__sum16 checksum, __be32 old_value, __be32 new_value) {
     __u32 old_host = bpf_ntohl(old_value);
@@ -99,14 +149,14 @@ static __always_inline __sum16 checksum_replace4(__sum16 checksum, __be32 old_va
     return bpf_htons((__u16)(~sum));
 }
 
-// static __always_inline __sum16 checksum_replace2(__sum16 checksum,__be16 old_value,__be16 new_value) {
-//     __u32 sum = (~bpf_ntohs(checksum)) & 0xFFFF;
-//     sum += (~bpf_ntohs(old_value)) & 0xFFFF;
-//     sum += bpf_ntohs(new_value) & 0xFFFF;
-//     sum = (sum & 0xFFFF) + (sum >> 16);
-//     sum = (sum & 0xFFFF) + (sum >> 16);
-//     return bpf_htons((__u16)(~sum));
-// }
+static __always_inline __sum16 checksum_replace2(__sum16 checksum, __be16 old_value, __be16 new_value) {
+    __u32 sum = (~bpf_ntohs(checksum)) & 0xFFFF;
+    sum += (~bpf_ntohs(old_value)) & 0xFFFF;
+    sum += bpf_ntohs(new_value) & 0xFFFF;
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    return bpf_htons((__u16)(~sum));
+}
 
 static __always_inline void update_ipv4_csum(struct iphdr *iph,__be32 old_addr,__be32 new_addr) {
     iph->check = checksum_replace4(iph->check,old_addr,new_addr);
@@ -138,36 +188,62 @@ static __always_inline int update_l4_csum(struct iphdr *iph,void *data_end,__be3
     return -1;
 }
 
-// record one packet against action
-static __always_inline void record_action(
-    struct xdp_md *ctx,
-    __u32 action
-)
-{
+static __always_inline int update_l4_port_csum(struct iphdr *iph, void *data_end, __be16 old_port, __be16 new_port, int source) {
+    void *offset = (void *)iph + iph->ihl * 4;
+    if (iph->protocol == IPPROTO_TCP) {
+        struct tcphdr *tcp = offset;
+        if ((void *)(tcp + 1) > data_end) return -1;
+        if (tcp->doff < 5 || (void *)tcp + tcp->doff * 4 > data_end) return -1;
+        tcp->check = checksum_replace2(tcp->check, old_port, new_port);
+        if (source) tcp->source = new_port;
+        else tcp->dest = new_port;
+        return 0;
+    }
+    return -1;
+}
+
+// record one packet against xdp verdict
+static __always_inline void record_action(struct xdp_md *ctx, __u32 action) {
     __u32 key = action;
-    struct packet_stats *stats;
-    stats = bpf_map_lookup_elem(&action_stats, &key);
+    struct packet_stats *stats = bpf_map_lookup_elem(&action_stats, &key);
     if (!stats)
         return;
-    __u64 packet_size =
-        (__u64)(ctx->data_end - ctx->data);
+    __u64 packet_size = (__u64)(ctx->data_end - ctx->data);
     stats->packets += 1;
     stats->bytes += packet_size;
 }
 
-static __always_inline int parse_ethhdr(void *data, void *data_end, struct packet_headers *hdr) {
+static __always_inline int record_and_return(struct xdp_md *ctx, int verdict) {
+    switch (verdict) {
+    case XDP_PASS:
+        record_action(ctx, ACTION_PASS);
+        break;
+    case XDP_DROP:
+        record_action(ctx, ACTION_DROP);
+        break;
+    case XDP_TX:
+        record_action(ctx, ACTION_TX);
+        break;
+    case XDP_REDIRECT:
+        record_action(ctx, ACTION_REDIRECT);
+        break;
+    default:
+        record_action(ctx, ACTION_DROP);
+        break;
+    }
+    return verdict;
+}
+
+static __always_inline int parse_ethhdr(void *data, void *data_end, struct packet_headers *hdr, void **next_hdr) {
     struct ethhdr *eth = data;
-    // Is ethernet header available ?
     if ((void *)(eth + 1) > data_end)
         return -1;
-    // read the ether type
     hdr->eth = eth;
     __u16 proto = bpf_ntohs(eth->h_proto);
     void *offset = (void *)(eth + 1);
     #pragma unroll
     for (int i = 0; i < 2; i++) {
-        if (proto != ETH_P_8021Q &&
-            proto != ETH_P_8021AD)
+        if (proto != ETH_P_8021Q && proto != ETH_P_8021AD)
             break;
         struct vlan_hdr_local *vlan = offset;
         if ((void *)(vlan + 1) > data_end)
@@ -175,6 +251,7 @@ static __always_inline int parse_ethhdr(void *data, void *data_end, struct packe
         proto = bpf_ntohs(vlan->encapsulated_proto);
         offset = (void *)(vlan + 1);
     }
+    *next_hdr = offset;
     return proto;
 }
 
@@ -195,8 +272,7 @@ static __always_inline struct iphdr *parse_iphdr(void *offset, void *data_end) {
 
 static __always_inline struct tcphdr *parse_tcphdr(struct iphdr *iph, void *data_end) {
     __u32 ip_header_length = iph->ihl * 4;
-    struct tcphdr *tcp =
-        (void *)iph + ip_header_length;
+    struct tcphdr *tcp = (void *)iph + ip_header_length;
     if ((void *)(tcp + 1) > data_end)
         return NULL;
     if (tcp->doff < 5)
@@ -209,11 +285,101 @@ static __always_inline struct tcphdr *parse_tcphdr(struct iphdr *iph, void *data
 
 static __always_inline struct udphdr *parse_udphdr(struct iphdr *iph, void *data_end) {
     __u32 ip_header_length = iph->ihl * 4;
-    struct udphdr *udp =
-        (void *)iph + ip_header_length;
+    struct udphdr *udp = (void *)iph + ip_header_length;
     if ((void *)(udp + 1) > data_end)
         return NULL;
     return udp;
+}
+
+static __always_inline __u32 hash_word(__u32 hash, __u32 word) {
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        hash ^= (word >> (i * 8)) & 0xff;
+        hash *= 16777619U;
+    }
+    return hash;
+}
+
+static __always_inline __u32 flow_hash(struct iphdr *iph, __be16 src_port, __be16 dst_port) {
+    __u32 hash = 2166136261U;
+    hash = hash_word(hash, bpf_ntohl(iph->saddr));
+    hash = hash_word(hash, bpf_ntohl(iph->daddr));
+    hash = hash_word(hash, bpf_ntohs(src_port));
+    hash = hash_word(hash, bpf_ntohs(dst_port));
+    hash ^= iph->protocol;
+    hash *= 16777619U;
+    return hash;
+}
+
+static __always_inline int forward_to_backend(struct xdp_md *ctx,struct ethhdr *eth,struct iphdr *iph,struct tcphdr *tcp,struct vip_meta *vip) {
+    void *data_end = (void *)(long)ctx->data_end;
+    if (!vip || vip->backend_count == 0) return XDP_PASS;
+    if (vip->backend_start + vip->backend_count > MAX_BACKENDS) return XDP_PASS;
+    if (iph->ttl <= 1)return XDP_DROP;
+    __u32 backend_id = vip->backend_start + (flow_hash(iph, tcp->source, tcp->dest) % vip->backend_count);
+    struct backend_value *backend = bpf_map_lookup_elem(&backend_map, &backend_id);
+    if (!backend) return XDP_DROP;
+    __be32 old_ip = iph->daddr;
+    __be16 old_port = tcp->dest;
+    struct reverse_key key = {
+        .backend_ip = backend->ip,
+        .client_ip = iph->saddr,
+        .backend_port = backend->port,
+        .client_port = tcp->source,
+        .proto = IPPROTO_TCP,
+        .reserved = {0, 0, 0},
+    };
+    struct reverse_value value = {
+        .vip_ip = old_ip,
+        .vip_port = old_port,
+    };
+    __builtin_memcpy(value.client_mac, eth->h_source, 6);
+    if (bpf_map_update_elem(&reverse_map, &key, &value, BPF_ANY) < 0) return XDP_DROP;
+    if (update_l4_csum(iph, data_end, old_ip, backend->ip) < 0) return XDP_DROP;
+    if (update_l4_port_csum(iph, data_end, old_port, backend->port, 0) < 0) return XDP_DROP;
+    update_ipv4_csum(iph, old_ip, backend->ip);
+    __u8 old_ttl = iph->ttl;
+    iph->ttl--;
+    __u16 old_word = ((__u16)old_ttl << 8) | iph->protocol;
+    __u16 new_word = ((__u16)iph->ttl << 8) | iph->protocol;
+    iph->check = checksum_replace2(iph->check, bpf_htons(old_word), bpf_htons(new_word));
+    iph->daddr = backend->ip;
+    __builtin_memcpy(eth->h_dest, backend->mac, 6);
+    __builtin_memcpy(eth->h_source, backend->lb_mac, 6);
+    return bpf_redirect_map(&tx_ports, backend_id, XDP_DROP);
+}
+
+static __always_inline int reverse_forward(struct xdp_md *ctx,struct ethhdr *eth,struct iphdr *iph,struct tcphdr *tcp) {
+    void *data_end = (void *)(long)ctx->data_end;
+    struct reverse_key key = {
+        .backend_ip = iph->saddr,
+        .client_ip = iph->daddr,
+        .backend_port = tcp->source,
+        .client_port = tcp->dest,
+        .proto = IPPROTO_TCP,
+        .reserved = {0, 0, 0},
+    };
+    struct reverse_value *rev = bpf_map_lookup_elem(&reverse_map, &key);
+    if (!rev) return -1;
+    if (iph->ttl <= 1) return XDP_DROP;
+    __be32 old_ip = iph->saddr;
+    __be16 old_port = tcp->source;
+    if (update_l4_csum(iph, data_end, old_ip, rev->vip_ip) < 0) return XDP_DROP;
+    if (update_l4_port_csum(iph, data_end, old_port, rev->vip_port, 1) < 0) return XDP_DROP;
+    update_ipv4_csum(iph, old_ip, rev->vip_ip);
+    __u8 old_ttl = iph->ttl;
+    iph->ttl--;
+    __u16 old_word = ((__u16)old_ttl << 8) | iph->protocol;
+    __u16 new_word = ((__u16)iph->ttl << 8) | iph->protocol;
+    iph->check = checksum_replace2(iph->check, bpf_htons(old_word), bpf_htons(new_word));
+    iph->saddr = rev->vip_ip;
+    __u32 zero = 0;
+    struct mac_value *lb_mac = bpf_map_lookup_elem(&lb_client_mac_map, &zero);
+    if (!lb_mac) return XDP_DROP;
+    __builtin_memcpy(eth->h_dest, rev->client_mac, 6);
+    __builtin_memcpy(eth->h_source, lb_mac->bytes, 6);
+    __u32 client_key = CLIENT_TX_SLOT;
+    return bpf_redirect_map(&tx_ports, client_key, XDP_DROP);
 }
 
 SEC("xdp")
@@ -239,42 +405,44 @@ int xdp_checksum_test(struct xdp_md *ctx){
 }
 
 SEC("xdp")
-int xdp_lb(struct xdp_md *ctx)
-{
+int xdp_lb(struct xdp_md *ctx) {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct packet_headers hdr = {};
-    int proto = parse_ethhdr(data, data_end, &hdr);
-    if (proto < 0) return XDP_PASS;
-    if (proto != ETH_P_IP) return XDP_PASS;
-    void *ip_offset = (void *)(hdr.eth + 1);
-    // skip VLAN headers to find IPv4
-    if (bpf_ntohs(hdr.eth->h_proto) == ETH_P_8021Q || bpf_ntohs(hdr.eth->h_proto) == ETH_P_8021AD) {
-        ip_offset = data + sizeof(struct ethhdr);
-        #pragma unroll
-        for (int i = 0; i < 2; i++) {
-            struct vlan_hdr_local *vlan = ip_offset;
-            if ((void *)(vlan + 1) > data_end) return XDP_PASS;
-            __u16 vlan_proto = bpf_ntohs(vlan->encapsulated_proto);
-            ip_offset = (void *)(vlan + 1);
-            if (vlan_proto != ETH_P_8021Q && vlan_proto != ETH_P_8021AD) break;
-        }
-    }
+    void *ip_offset = NULL;
+    int proto = parse_ethhdr(data, data_end, &hdr, &ip_offset);
+    if (proto < 0 || proto != ETH_P_IP) return record_and_return(ctx, XDP_PASS);
+
     hdr.ip = parse_iphdr(ip_offset, data_end);
-    if (!hdr.ip) return XDP_PASS;
+    if (!hdr.ip) return record_and_return(ctx, XDP_PASS);
+
     // non-initial IPv4 fragments have no l4 header here
-    if (bpf_ntohs(hdr.ip->frag_off) & 0x1FFF) return XDP_PASS;
+    if (bpf_ntohs(hdr.ip->frag_off) & 0x1FFF) return record_and_return(ctx, XDP_PASS);
     if (hdr.ip->protocol == IPPROTO_TCP) {
         hdr.tcp = parse_tcphdr(hdr.ip, data_end);
-        if (!hdr.tcp) return XDP_PASS;
-        bpf_printk("TCP %pI4:%u -> %pI4:%u",&hdr.ip->saddr,bpf_ntohs(hdr.tcp->source),&hdr.ip->daddr,bpf_ntohs(hdr.tcp->dest));
-    } else if (hdr.ip->protocol == IPPROTO_UDP) {
-        hdr.udp = parse_udphdr(hdr.ip, data_end);
-        if (!hdr.udp) return XDP_PASS;
-        bpf_printk("UDP %pI4:%u -> %pI4:%u",&hdr.ip->saddr,bpf_ntohs(hdr.udp->source),&hdr.ip->daddr,bpf_ntohs(hdr.udp->dest));
+        if (!hdr.tcp) return record_and_return(ctx, XDP_PASS);
+        struct vip_key vkey = {
+            .vip_ip = hdr.ip->daddr,
+            .vip_port = hdr.tcp->dest,
+            .proto = IPPROTO_TCP,
+            .reserved = 0,
+        };
+        struct vip_meta *vip = bpf_map_lookup_elem(&vip_map, &vkey);
+        if (vip) {
+            int verdict = forward_to_backend(ctx, hdr.eth, hdr.ip, hdr.tcp, vip);
+            return record_and_return(ctx, verdict);
+        }
+        int rev_verdict = reverse_forward(ctx, hdr.eth, hdr.ip, hdr.tcp);
+        if (rev_verdict >= 0) return record_and_return(ctx, rev_verdict);
+        return record_and_return(ctx, XDP_PASS);
     }
-    record_action(ctx, ACTION_PASS);
-    return XDP_PASS;
+
+    if (hdr.ip->protocol == IPPROTO_UDP) {
+        hdr.udp = parse_udphdr(hdr.ip, data_end);
+        if (!hdr.udp) return record_and_return(ctx, XDP_PASS);
+    }
+
+    return record_and_return(ctx, XDP_PASS);
 }
 
 char LICENSE[] SEC("license") = "GPL";

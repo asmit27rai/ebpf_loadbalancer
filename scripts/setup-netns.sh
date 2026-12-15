@@ -46,6 +46,11 @@ create_link() {
 
     ip -n "$ns_a" link set "$if_a" up
     ip -n "$ns_b" link set "$if_b" up
+
+    ip netns exec "$ns_a" ethtool -K "$if_a" tx off >/dev/null 2>&1 || true
+    ip netns exec "$ns_b" ethtool -K "$if_b" tx off >/dev/null 2>&1 || true
+    ip netns exec "$ns_a" ethtool -K "$if_a" gro on >/dev/null 2>&1 || true
+    ip netns exec "$ns_b" ethtool -K "$if_b" gro on >/dev/null 2>&1 || true
 }
 
 start_backend() {
