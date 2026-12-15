@@ -1,7 +1,7 @@
 .PHONY: generate build clean
 
 generate:
-	BPF2GO_CFLAGS="-O2 -g -Wall -Werror" go generate ./cmd/ebpf_lb
+	BPF2GO_CFLAGS="-O2 -g -Wall -Werror" go generate ./...
 
 build: generate
 	mkdir -p bin
@@ -11,4 +11,4 @@ test: generate
 	go test -exec sudo -v ./...
 
 clean:
-	rm -rf bin cmd/ebpf_lb/*_bpfel.go cmd/ebpf_lb/*_bpfeb.go cmd/ebpf_lb/*.o
+	rm -rf bin cmd/ebpf_lb/*_bpfel.go cmd/ebpf_lb/*_bpfeb.go cmd/ebpf_lb/*.o pkg/metrics/*_bpfel.go pkg/metrics/*_bpfeb.go pkg/metrics/*.o

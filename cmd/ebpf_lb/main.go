@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 	"github.com/asmit27rai/ebpf_lb/pkg/health"
+	"github.com/asmit27rai/ebpf_lb/pkg/metrics"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
@@ -24,6 +25,8 @@ func main() {
 	lbModeFlag := flag.String("lb-mode", "nat", "Load balancing mode: nat or dsr")
 	configPath := flag.String("config", "config.yaml", "Path to the config file")
 	adminAddr := flag.String("admin-addr", ":9090", "admin HTTP API listen address keep empty to disable")
+	enableObs := flag.Bool("obs", true, "Enable eBPF TCP tracepoint observability RingBuffer")
+	obsJSON := flag.Bool("obs-json", true, "Print live RingBuffer observability events as JSON")
 	flag.Parse()
 	var lbMode uint32
 	switch *lbModeFlag {
@@ -112,8 +115,30 @@ func main() {
 	)
 	defer stop()
 
+	prom := metrics.NewPromCollector()
+	var obs *metrics.Observer
+	if *enableObs {
+		backendByIP := make(map[string]int, len(cfg.Backends))
+		for _, b := range cfg.Backends {
+			backendByIP[b.IP] = int(b.ID)
+		}
+		var err error
+		obs, err = metrics.StartObserver(backendByIP)
+		if err != nil {
+			log.Fatalf("start eBPF tracepoint observer: %v", err)
+		}
+		defer obs.Close()
+		log.Println("eBPF TCP tracepoints and ringbuffer event stream active")
+		go obs.Run(ctx, func(ev metrics.NetEvent) {
+			prom.RecordEvent(ev)
+			if *obsJSON {
+				metrics.PrintJSON(ev)
+			}
+		})
+	}
+
 	checker := health.NewChecker(healthTargets, 3, 2, 500*time.Millisecond)
-	admin := NewAdminServer(&objs, checker, cfg, *configPath, *lbModeFlag)
+	admin := NewAdminServer(&objs, checker, cfg, *configPath, *lbModeFlag, cpuCount, prom, obs)
 	go checker.Run(ctx, time.Second, admin.OnHealthChange)
 	if *adminAddr != "" {
 		srv := &http.Server{

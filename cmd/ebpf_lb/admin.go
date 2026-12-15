@@ -9,6 +9,7 @@ import (
 	"sync"
 	"github.com/asmit27rai/ebpf_lb/pkg/controlplane"
 	"github.com/asmit27rai/ebpf_lb/pkg/health"
+	"github.com/asmit27rai/ebpf_lb/pkg/metrics"
 	"github.com/cilium/ebpf"
 )
 
@@ -19,20 +20,27 @@ type AdminServer struct {
 	cfg *Config
 	configPath string
 	lbMode string
+	cpuCount int
+	prom *metrics.PromCollector
+	obs *metrics.Observer
 }
 
-func NewAdminServer(objs *xdpObjects, checker *health.Checker, cfg *Config, configPath, lbMode string) *AdminServer {
+func NewAdminServer(objs *xdpObjects,checker *health.Checker,cfg *Config,configPath, lbMode string,cpuCount int,prom *metrics.PromCollector,obs *metrics.Observer) *AdminServer {
 	return &AdminServer{
 		objs: objs,
 		checker: checker,
 		cfg: cfg,
 		configPath: configPath,
 		lbMode: lbMode,
+		cpuCount: cpuCount,
+		prom: prom,
+		obs: obs,
 	}
 }
 
 func (a *AdminServer) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", a.handleMetrics)
 	mux.HandleFunc("GET /v1/health", a.handleHealth)
 	mux.HandleFunc("GET /v1/vips", a.handleListVIPs)
 	mux.HandleFunc("POST /v1/vips", a.handleUpsertVIP)
@@ -275,4 +283,49 @@ func (a *AdminServer) handleReload(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
+}
+
+func (a *AdminServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	snap := metrics.ScrapeSnapshot{
+		ConntrackByState: map[string]int{"new": 0, "established": 0, "closing": 0, "closed": 0},
+	}
+	if xdpSnap, err := readSnapshot(a.objs.ActionStats, a.cpuCount); err == nil {
+		for i := 0; i < ActionCount; i++ {
+			snap.Actions = append(snap.Actions, metrics.ActionStat{
+				Action: actionNames[i],
+				Packets: xdpSnap[i].Packets,
+				Bytes: xdpSnap[i].Bytes,
+			})
+		}
+	}
+	for _, st := range a.checker.Snapshot() {
+		snap.Backends = append(snap.Backends, metrics.BackendHealthStat{
+			ID: st.Target.ID,
+			Name: st.Target.Name,
+			Healthy: st.Healthy,
+		})
+	}
+	var ctKey conntrackKey
+	var ctVal conntrackValue
+	iter := a.objs.ConntrackMap.Iterate()
+	for iter.Next(&ctKey, &ctVal) {
+		switch ctVal.TCPState {
+		case 0:
+			snap.ConntrackByState["new"]++
+		case 1:
+			snap.ConntrackByState["established"]++
+		case 2:
+			snap.ConntrackByState["closing"]++
+		case 3:
+			snap.ConntrackByState["closed"]++
+		}
+	}
+	zero := uint32(0)
+	_ = a.objs.ActiveTableIdx.Lookup(&zero, &snap.ActiveTableIdx)
+	if a.obs != nil {
+		snap.KernelDropped = a.obs.KernelDropped()
+		snap.UserspaceDropped = a.obs.UserspaceDropped()
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	a.prom.WritePrometheus(w, snap)
 }
