@@ -94,12 +94,37 @@ struct mac_value {
     __u8 bytes[6];
 };
 
+enum ct_tcp_state {
+    CT_NEW = 0,
+    CT_ESTABLISHED = 1,
+    CT_CLOSING = 2,
+    CT_CLOSED = 3,
+};
+
+struct conntrack_key {
+    __be32 src_ip;
+    __be32 dst_ip;
+    __be16 src_port;
+    __be16 dst_port;
+    __u8 proto;
+    __u8 pad[3];
+};
+
+struct conntrack_value {
+    __u64 last_seen_ns;
+    __u32 backend_id;
+    __u8 tcp_state;
+    __u8 pad[3];
+};
+
 _Static_assert(sizeof(struct vip_key) == 8, "vip_key must be 8 bytes");
 _Static_assert(sizeof(struct vip_meta) == 8, "vip_meta must be 8 bytes");
 _Static_assert(sizeof(struct backend_value) == 24, "backend_value must be 24 bytes");
 _Static_assert(sizeof(struct reverse_key) == 16, "reverse_key must be 16 bytes");
 _Static_assert(sizeof(struct reverse_value) == 12, "reverse_value must be 12 bytes");
 _Static_assert(sizeof(struct mac_value) == 6, "mac_value must be 6 bytes");
+_Static_assert(sizeof(struct conntrack_key) == 16, "conntrack_key must be 16 bytes");
+_Static_assert(sizeof(struct conntrack_value) == 16, "conntrack_value must be 16 bytes");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -135,6 +160,13 @@ struct {
     __type(key, __u32);
     __type(value, struct mac_value);
 } lb_client_mac_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct conntrack_key);
+    __type(value, struct conntrack_value);
+} conntrack_map SEC(".maps");
 
 static __always_inline __sum16 checksum_replace4(__sum16 checksum, __be32 old_value, __be32 new_value) {
     __u32 old_host = bpf_ntohl(old_value);
@@ -265,8 +297,8 @@ static __always_inline struct iphdr *parse_iphdr(void *offset, void *data_end) {
     if (iph->ihl < 5)
         return NULL;
     __u32 ip_header_length = iph->ihl * 4;
-    if ((void *)iph + ip_header_length > data_end)
-        return NULL;
+    if ((void *)iph + ip_header_length > data_end) return NULL;
+    if (bpf_ntohs(iph->tot_len) < ip_header_length) return NULL;
     return iph;
 }
 
@@ -286,7 +318,8 @@ static __always_inline struct tcphdr *parse_tcphdr(struct iphdr *iph, void *data
 static __always_inline struct udphdr *parse_udphdr(struct iphdr *iph, void *data_end) {
     __u32 ip_header_length = iph->ihl * 4;
     struct udphdr *udp = (void *)iph + ip_header_length;
-    if ((void *)(udp + 1) > data_end)
+    if ((void *)(udp + 1) > data_end) return NULL;
+    if (bpf_ntohs(udp->len) < sizeof(struct udphdr))
         return NULL;
     return udp;
 }
@@ -311,12 +344,54 @@ static __always_inline __u32 flow_hash(struct iphdr *iph, __be16 src_port, __be1
     return hash;
 }
 
+static __always_inline __u8 next_tcp_state(struct tcphdr *tcp, __u8 cur_state) {
+    if (tcp->rst)
+        return CT_CLOSED;
+    if (tcp->fin)
+        return CT_CLOSING;
+    if (tcp->syn && !tcp->ack)
+        return CT_NEW;
+    if (cur_state == CT_NEW || cur_state == CT_ESTABLISHED)
+        return CT_ESTABLISHED;
+    return cur_state;
+}
+
 static __always_inline int forward_to_backend(struct xdp_md *ctx,struct ethhdr *eth,struct iphdr *iph,struct tcphdr *tcp,struct vip_meta *vip) {
     void *data_end = (void *)(long)ctx->data_end;
     if (!vip || vip->backend_count == 0) return XDP_PASS;
     if (vip->backend_start + vip->backend_count > MAX_BACKENDS) return XDP_PASS;
-    if (iph->ttl <= 1)return XDP_DROP;
-    __u32 backend_id = vip->backend_start + (flow_hash(iph, tcp->source, tcp->dest) % vip->backend_count);
+    if (iph->ttl <= 1) return XDP_DROP;
+    if (tcp->syn && (tcp->fin || tcp->rst)) return XDP_DROP;
+
+    struct conntrack_key ct_key = {
+        .src_ip = iph->saddr,
+        .dst_ip = iph->daddr,
+        .src_port = tcp->source,
+        .dst_port = tcp->dest,
+        .proto = IPPROTO_TCP,
+        .pad = {0, 0, 0},
+    };
+
+    __u64 now_ns = bpf_ktime_get_ns();
+    __u32 backend_id = 0;
+    int is_new_syn = (tcp->syn && !tcp->ack);
+    struct conntrack_value *ct = bpf_map_lookup_elem(&conntrack_map, &ct_key);
+
+    if (ct && !is_new_syn && ct->tcp_state != CT_CLOSED) {
+        backend_id = ct->backend_id;
+        ct->last_seen_ns = now_ns;
+        ct->tcp_state = next_tcp_state(tcp, ct->tcp_state);
+    } else {
+        backend_id = vip->backend_start + (flow_hash(iph, tcp->source, tcp->dest) % vip->backend_count);
+        struct conntrack_value new_ct = {
+            .last_seen_ns = now_ns,
+            .backend_id = backend_id,
+            .tcp_state = next_tcp_state(tcp, CT_NEW),
+            .pad = {0, 0, 0},
+        };
+        bpf_map_update_elem(&conntrack_map, &ct_key, &new_ct, BPF_ANY);
+    }
+
     struct backend_value *backend = bpf_map_lookup_elem(&backend_map, &backend_id);
     if (!backend) return XDP_DROP;
     __be32 old_ip = iph->daddr;
@@ -362,6 +437,20 @@ static __always_inline int reverse_forward(struct xdp_md *ctx,struct ethhdr *eth
     struct reverse_value *rev = bpf_map_lookup_elem(&reverse_map, &key);
     if (!rev) return -1;
     if (iph->ttl <= 1) return XDP_DROP;
+
+    struct conntrack_key ct_key = {
+        .src_ip = iph->daddr,
+        .dst_ip = rev->vip_ip,
+        .src_port = tcp->dest,
+        .dst_port = rev->vip_port,
+        .proto = IPPROTO_TCP,
+        .pad = {0, 0, 0},
+    };
+    struct conntrack_value *ct = bpf_map_lookup_elem(&conntrack_map, &ct_key);
+    if (ct) {
+        ct->last_seen_ns = bpf_ktime_get_ns();
+        ct->tcp_state = next_tcp_state(tcp, ct->tcp_state);
+    }
     __be32 old_ip = iph->saddr;
     __be16 old_port = tcp->source;
     if (update_l4_csum(iph, data_end, old_ip, rev->vip_ip) < 0) return XDP_DROP;
@@ -416,8 +505,8 @@ int xdp_lb(struct xdp_md *ctx) {
     hdr.ip = parse_iphdr(ip_offset, data_end);
     if (!hdr.ip) return record_and_return(ctx, XDP_PASS);
 
-    // non-initial IPv4 fragments have no l4 header here
-    if (bpf_ntohs(hdr.ip->frag_off) & 0x1FFF) return record_and_return(ctx, XDP_PASS);
+    // pass fragmented IPv4 packets
+    if (bpf_ntohs(hdr.ip->frag_off) & 0x3FFF) return record_and_return(ctx, XDP_PASS);
     if (hdr.ip->protocol == IPPROTO_TCP) {
         hdr.tcp = parse_tcphdr(hdr.ip, data_end);
         if (!hdr.tcp) return record_and_return(ctx, XDP_PASS);

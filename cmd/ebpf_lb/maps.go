@@ -37,6 +37,22 @@ type macValue struct {
 	Bytes [6]byte
 }
 
+type conntrackKey struct {
+	SrcIP   uint32
+	DstIP   uint32
+	SrcPort uint16
+	DstPort uint16
+	Proto   uint8
+	Pad     [3]byte
+}
+
+type conntrackValue struct {
+	LastSeenNS uint64
+	BackendID  uint32
+	TCPState   uint8
+	Pad        [3]byte
+}
+
 func validateMapStructLayouts() error {
 	if unsafe.Sizeof(vipKey{}) != 8 {
 		return fmt.Errorf("vipKey size mismatch: got %d, want 8", unsafe.Sizeof(vipKey{}))
@@ -55,6 +71,12 @@ func validateMapStructLayouts() error {
 	}
 	if unsafe.Sizeof(macValue{}) != 6 {
 		return fmt.Errorf("macValue size mismatch: got %d, want 6", unsafe.Sizeof(macValue{}))
+	}
+	if unsafe.Sizeof(conntrackKey{}) != 16 {
+		return fmt.Errorf("conntrackKey size mismatch: got %d, want 16", unsafe.Sizeof(conntrackKey{}))
+	}
+	if unsafe.Sizeof(conntrackValue{}) != 16 {
+		return fmt.Errorf("conntrackValue size mismatch: got %d, want 16", unsafe.Sizeof(conntrackValue{}))
 	}
 	return nil
 }

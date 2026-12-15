@@ -23,6 +23,24 @@ type xdpBackendValue struct {
 	Reserved uint16
 }
 
+type xdpConntrackKey struct {
+	_       structs.HostLayout
+	SrcIp   uint32
+	DstIp   uint32
+	SrcPort uint16
+	DstPort uint16
+	Proto   uint8
+	Pad     [3]uint8
+}
+
+type xdpConntrackValue struct {
+	_          structs.HostLayout
+	LastSeenNs uint64
+	BackendId  uint32
+	TcpState   uint8
+	Pad        [3]uint8
+}
+
 type xdpMacValue struct {
 	_     structs.HostLayout
 	Bytes [6]uint8
@@ -71,6 +89,7 @@ type xdpVipMeta struct {
 const (
 	xdpMapActionStats      = "action_stats"
 	xdpMapBackendMap       = "backend_map"
+	xdpMapConntrackMap     = "conntrack_map"
 	xdpMapLbClientMacMap   = "lb_client_mac_map"
 	xdpMapReverseMap       = "reverse_map"
 	xdpMapTxPorts          = "tx_ports"
@@ -131,6 +150,7 @@ type xdpProgramSpecs struct {
 type xdpMapSpecs struct {
 	ActionStats    *ebpf.MapSpec `ebpf:"action_stats"`
 	BackendMap     *ebpf.MapSpec `ebpf:"backend_map"`
+	ConntrackMap   *ebpf.MapSpec `ebpf:"conntrack_map"`
 	LbClientMacMap *ebpf.MapSpec `ebpf:"lb_client_mac_map"`
 	ReverseMap     *ebpf.MapSpec `ebpf:"reverse_map"`
 	TxPorts        *ebpf.MapSpec `ebpf:"tx_ports"`
@@ -165,6 +185,7 @@ func (o *xdpObjects) Close() error {
 type xdpMaps struct {
 	ActionStats    *ebpf.Map `ebpf:"action_stats"`
 	BackendMap     *ebpf.Map `ebpf:"backend_map"`
+	ConntrackMap   *ebpf.Map `ebpf:"conntrack_map"`
 	LbClientMacMap *ebpf.Map `ebpf:"lb_client_mac_map"`
 	ReverseMap     *ebpf.Map `ebpf:"reverse_map"`
 	TxPorts        *ebpf.Map `ebpf:"tx_ports"`
@@ -175,6 +196,7 @@ func (m *xdpMaps) Close() error {
 	return _XdpClose(
 		m.ActionStats,
 		m.BackendMap,
+		m.ConntrackMap,
 		m.LbClientMacMap,
 		m.ReverseMap,
 		m.TxPorts,
