@@ -11,6 +11,9 @@
 #define MAX_BACKENDS     255
 #define CLIENT_TX_SLOT   255
 
+#define LB_MODE_NAT      0
+#define LB_MODE_DSR      1
+
 #define MAGLEV_SIZE 65537
 
 struct {
@@ -42,6 +45,14 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } backend_health SEC(".maps");
+
+// 0 = NAT will default, 1 = DSR IPIP encapsulation
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} lb_mode_map SEC(".maps");
 
 struct vlan_hdr_local {
     __be16 tci; // VLAN ID and priority information
@@ -95,7 +106,7 @@ struct vip_meta {
     __u32 backend_count;
 };
 
-// backend val having exactly 16 bytes (ip, port, mac, ifindex)
+// backend val having exactly 28 bytes
 struct backend_value {
     __be32 ip;
     __be16 port;
@@ -103,6 +114,7 @@ struct backend_value {
     __u32 ifindex;
     __u8 lb_mac[6];
     __u16 reserved;
+    __be32 lb_ip;
 };
 
 // reverse NAT key having exactly 16 bytes with zero hidden padding (4B -> 4B -> 2B -> 2B -> 1B -> 3B)
@@ -151,7 +163,7 @@ struct conntrack_value {
 
 _Static_assert(sizeof(struct vip_key) == 8, "vip_key must be 8 bytes");
 _Static_assert(sizeof(struct vip_meta) == 8, "vip_meta must be 8 bytes");
-_Static_assert(sizeof(struct backend_value) == 24, "backend_value must be 24 bytes");
+_Static_assert(sizeof(struct backend_value) == 28, "backend_value must be 28 bytes");
 _Static_assert(sizeof(struct reverse_key) == 16, "reverse_key must be 16 bytes");
 _Static_assert(sizeof(struct reverse_value) == 12, "reverse_value must be 12 bytes");
 _Static_assert(sizeof(struct mac_value) == 6, "mac_value must be 6 bytes");
@@ -388,6 +400,59 @@ static __always_inline __u8 next_tcp_state(struct tcphdr *tcp, __u8 cur_state) {
     return cur_state;
 }
 
+static __always_inline __sum16 ipv4_csum(struct iphdr *iph) {
+    iph->check = 0;
+    __s64 csum = bpf_csum_diff(0, 0, (__be32 *)iph, sizeof(*iph), 0);
+    if (csum < 0) return 0;
+    __u32 sum = (__u32)csum;
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    return (__sum16)(~sum);
+}
+
+static __always_inline int is_dsr_mode(void) {
+    __u32 zero = 0;
+    __u32 *mode = bpf_map_lookup_elem(&lb_mode_map, &zero);
+    return mode && *mode == LB_MODE_DSR;
+}
+
+static __always_inline int forward_dsr_ipip(struct xdp_md *ctx,struct iphdr *iph,__u32 backend_id,struct backend_value *backend) {
+    __u16 inner_len = bpf_ntohs(iph->tot_len);
+    __u8 inner_tos = iph->tos;
+    __be16 inner_id = iph->id;
+    __be32 outer_src = backend->lb_ip;
+    __be32 outer_dst = backend->ip;
+    __u8 dst_mac[6];
+    __u8 src_mac[6];
+    __builtin_memcpy(dst_mac, backend->mac, 6);
+    __builtin_memcpy(src_mac, backend->lb_mac, 6);
+    if (bpf_xdp_adjust_head(ctx, -(int)sizeof(struct iphdr)) < 0) return XDP_DROP;
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ethhdr *new_eth = data;
+    struct iphdr *outer_ip_dst = (void *)(new_eth + 1);
+    if ((void *)(outer_ip_dst + 1) > data_end) return XDP_DROP;
+    new_eth->h_proto = bpf_htons(ETH_P_IP);
+    __builtin_memcpy(new_eth->h_dest, dst_mac, 6);
+    __builtin_memcpy(new_eth->h_source, src_mac, 6);
+    struct iphdr outer_ip = {
+        .version = 4,
+        .ihl = 5,
+        .tos = inner_tos,
+        .tot_len = bpf_htons(inner_len + (int)sizeof(struct iphdr)),
+        .id = inner_id,
+        .frag_off = 0,
+        .ttl = 64,
+        .protocol = IPPROTO_IPIP,
+        .check = 0,
+        .saddr = outer_src,
+        .daddr = outer_dst,
+    };
+    outer_ip.check = ipv4_csum(&outer_ip);
+    __builtin_memcpy(outer_ip_dst, &outer_ip, sizeof(outer_ip));
+    return bpf_redirect_map(&tx_ports, backend_id, XDP_DROP);
+}
+
 static __always_inline int is_backend_healthy(__u32 backend_id) {
     __u32 *healthy = bpf_map_lookup_elem(&backend_health, &backend_id);
     return healthy && *healthy == 1;
@@ -449,6 +514,9 @@ static __always_inline int forward_to_backend(struct xdp_md *ctx,struct ethhdr *
 
     struct backend_value *backend = bpf_map_lookup_elem(&backend_map, &backend_id);
     if (!backend) return XDP_DROP;
+    if (is_dsr_mode()) {
+        return forward_dsr_ipip(ctx, iph, backend_id, backend);
+    }
     __be32 old_ip = iph->daddr;
     __be16 old_port = tcp->dest;
     struct reverse_key key = {

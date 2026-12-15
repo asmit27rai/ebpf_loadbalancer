@@ -21,6 +21,7 @@ type xdpBackendValue struct {
 	Ifindex  uint32
 	LbMac    [6]uint8
 	Reserved uint16
+	LbIp     uint32
 }
 
 type xdpConntrackKey struct {
@@ -93,6 +94,7 @@ const (
 	xdpMapBackendMap       = "backend_map"
 	xdpMapConntrackMap     = "conntrack_map"
 	xdpMapLbClientMacMap   = "lb_client_mac_map"
+	xdpMapLbModeMap        = "lb_mode_map"
 	xdpMapMaglevA          = "maglev_A"
 	xdpMapMaglevB          = "maglev_B"
 	xdpMapReverseMap       = "reverse_map"
@@ -158,6 +160,7 @@ type xdpMapSpecs struct {
 	BackendMap     *ebpf.MapSpec `ebpf:"backend_map"`
 	ConntrackMap   *ebpf.MapSpec `ebpf:"conntrack_map"`
 	LbClientMacMap *ebpf.MapSpec `ebpf:"lb_client_mac_map"`
+	LbModeMap      *ebpf.MapSpec `ebpf:"lb_mode_map"`
 	MaglevA        *ebpf.MapSpec `ebpf:"maglev_A"`
 	MaglevB        *ebpf.MapSpec `ebpf:"maglev_B"`
 	ReverseMap     *ebpf.MapSpec `ebpf:"reverse_map"`
@@ -197,6 +200,7 @@ type xdpMaps struct {
 	BackendMap     *ebpf.Map `ebpf:"backend_map"`
 	ConntrackMap   *ebpf.Map `ebpf:"conntrack_map"`
 	LbClientMacMap *ebpf.Map `ebpf:"lb_client_mac_map"`
+	LbModeMap      *ebpf.Map `ebpf:"lb_mode_map"`
 	MaglevA        *ebpf.Map `ebpf:"maglev_A"`
 	MaglevB        *ebpf.Map `ebpf:"maglev_B"`
 	ReverseMap     *ebpf.Map `ebpf:"reverse_map"`
@@ -212,6 +216,7 @@ func (m *xdpMaps) Close() error {
 		m.BackendMap,
 		m.ConntrackMap,
 		m.LbClientMacMap,
+		m.LbModeMap,
 		m.MaglevA,
 		m.MaglevB,
 		m.ReverseMap,

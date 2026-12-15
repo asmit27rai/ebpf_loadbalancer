@@ -6,12 +6,11 @@ import (
 	"errors"
 	"flag"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
-
-	"github.com/asmit27rai/ebpf_lb/pkg/controlplane"
 	"github.com/asmit27rai/ebpf_lb/pkg/health"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -22,8 +21,19 @@ func main() {
 	ifaceName := flag.String("iface", "veth-lb-c", "Network interface of XDP attachment")
 
 	mode := flag.String("mode", "best-effort", "XDP mode: best-effort, native or generic")
+	lbModeFlag := flag.String("lb-mode", "nat", "Load balancing mode: nat or dsr")
 	configPath := flag.String("config", "config.yaml", "Path to the config file")
+	adminAddr := flag.String("admin-addr", ":9090", "admin HTTP API listen address keep empty to disable")
 	flag.Parse()
+	var lbMode uint32
+	switch *lbModeFlag {
+	case "nat":
+		lbMode = lbModeNAT
+	case "dsr":
+		lbMode = lbModeDSR
+	default:
+		log.Fatalf("invalid lb-mode: %s (expected nat or dsr)", *lbModeFlag)
+	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		log.Fatalf("removing memlock rlimit failed: %v", err)
 	}
@@ -44,11 +54,11 @@ func main() {
 	}
 	defer objs.Close()
 
-	backendIfaces, healthTargets, err := loadKernelConfig(*configPath, &objs, clientIface)
+	cfg, backendIfaces, healthTargets, err := loadKernelConfig(*configPath, &objs, clientIface, lbMode)
 	if err != nil {
 		log.Fatalf("load kernel config: %v", err)
 	}
-	log.Println("vip, backend, tx_ports, maglev, and health maps fetched successfully")
+	log.Printf("maps populated successfully (lb-mode=%s)", *lbModeFlag)
 
 	var attachFlags link.XDPAttachFlags
 	switch *mode {
@@ -63,9 +73,11 @@ func main() {
 	}
 
 	attachTargets := []*net.Interface{clientIface}
-	for _, bIface := range backendIfaces {
-		if bIface.Index != clientIface.Index {
-			attachTargets = append(attachTargets, bIface)
+	if lbMode == lbModeNAT {
+		for _, bIface := range backendIfaces {
+			if bIface.Index != clientIface.Index {
+				attachTargets = append(attachTargets, bIface)
+			}
 		}
 	}
 	var links []link.Link
@@ -101,26 +113,40 @@ func main() {
 	defer stop()
 
 	checker := health.NewChecker(healthTargets, 3, 2, 500*time.Millisecond)
-	go checker.Run(ctx, time.Second, func(healthy []health.Target) {
-		if err := syncBackendHealth(objs.BackendHealth, healthTargets, healthy); err != nil {
-			log.Printf("sync backend_health failed: %v", err)
-			return
+	admin := NewAdminServer(&objs, checker, cfg, *configPath, *lbModeFlag)
+	go checker.Run(ctx, time.Second, admin.OnHealthChange)
+	if *adminAddr != "" {
+		srv := &http.Server{
+			Addr:              *adminAddr,
+			Handler:           admin.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
 		}
-		if len(healthy) == 0 {
-			log.Printf("all backends unhealthy")
-			return
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("server error: %v", err)
+			}
+		}()
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+		}()
+	}
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighup:
+				if err := admin.Reload(); err != nil {
+					log.Printf("signup reload failed: %v", err)
+				}
+			}
 		}
-		slotIDs, err := buildMaglevSlotIDs(healthy)
-		if err != nil {
-			log.Printf("rebuild Maglev failed: %v", err)
-			return
-		}
-		if err := controlplane.PublishMaglev(objs.MaglevA, objs.MaglevB, objs.ActiveTableIdx, slotIDs); err != nil {
-			log.Printf("atomic maglev swap failed: %v", err)
-			return
-		}
-		log.Printf("atomic Maglev swap complete -> active backends is [%s]", health.FormatNames(healthy))
-	})
+	}()
 
 	previous, err := readSnapshot(objs.ActionStats, cpuCount)
 	if err != nil {

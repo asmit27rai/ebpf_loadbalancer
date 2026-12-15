@@ -10,9 +10,14 @@ import (
 )
 
 type Target struct {
-	ID uint32
-	Name string
-	URL string
+	ID uint32 `json:"id"`
+	Name string `json:"name"`
+	URL string `json:"url"`
+}
+
+type Status struct {
+	Target Target `json:"target"`
+	Healthy bool `json:"healthy"`
 }
 
 type state struct {
@@ -23,6 +28,7 @@ type state struct {
 }
 
 type Checker struct {
+	mu sync.RWMutex
 	states []*state
 	failThreshold int
 	recoverThreshold int
@@ -40,6 +46,45 @@ func NewChecker(targets []Target, failThreshold, recoverThreshold int, timeout t
 		recoverThreshold: recoverThreshold,
 		client: &http.Client{Timeout: timeout},
 	}
+}
+
+func (c *Checker) UpdateTargets(targets []Target) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev := make(map[uint32]*state, len(c.states))
+	for _, st := range c.states {
+		prev[st.target.ID] = st
+	}
+	next := make([]*state, len(targets))
+	for i, t := range targets {
+		if old, ok := prev[t.ID]; ok && old.target.URL == t.URL {
+			old.target = t
+			next[i] = old
+		} else {
+			next[i] = &state{target: t, healthy: true}
+		}
+	}
+	c.states = next
+}
+
+func (c *Checker) Snapshot() []Status {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]Status, len(c.states))
+	for i, st := range c.states {
+		out[i] = Status{Target: st.target, Healthy: st.healthy}
+	}
+	return out
+}
+
+func (c *Checker) Targets() []Target {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]Target, len(c.states))
+	for i, st := range c.states {
+		out[i] = st.target
+	}
+	return out
 }
 
 func (c *Checker) probe(ctx context.Context, url string) bool {
@@ -63,19 +108,34 @@ func (c *Checker) Run(ctx context.Context, interval time.Duration, onChange func
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			results := make([]bool, len(c.states))
+			targets := c.Targets()
+			results := make(map[uint32]bool, len(targets))
+			var resMu sync.Mutex
 			var wg sync.WaitGroup
-			for i, st := range c.states {
+			for _, t := range targets {
 				wg.Add(1)
-				go func(idx int, url string) {
+				go func(target Target) {
 					defer wg.Done()
-					results[idx] = c.probe(ctx, url)
-				}(i, st.target.URL)
+					ok := c.probe(ctx, target.URL)
+					resMu.Lock()
+					results[target.ID] = ok
+					resMu.Unlock()
+				}(t)
 			}
 			wg.Wait()
 			changed := false
-			for i, st := range c.states {
-				if results[i] {
+			var healthy []Target
+
+			c.mu.Lock()
+			for _, st := range c.states {
+				ok, probed := results[st.target.ID]
+				if !probed {
+					if st.healthy {
+						healthy = append(healthy, st.target)
+					}
+					continue
+				}
+				if ok {
 					st.failCount = 0
 					if !st.healthy {
 						st.passCount++
@@ -98,14 +158,12 @@ func (c *Checker) Run(ctx context.Context, interval time.Duration, onChange func
 						}
 					}
 				}
-			}
-			if changed {
-				healthy := make([]Target, 0, len(c.states))
-				for _, st := range c.states {
-					if st.healthy {
-						healthy = append(healthy, st.target)
-					}
+				if st.healthy {
+					healthy = append(healthy, st.target)
 				}
+			}
+			c.mu.Unlock()
+			if changed {
 				onChange(healthy)
 			}
 		}

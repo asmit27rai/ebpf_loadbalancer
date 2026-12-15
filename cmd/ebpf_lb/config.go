@@ -56,6 +56,21 @@ func protocolNumber(protocol string) (uint8, error) {
 	}
 }
 
+func interfaceIPv4(iface *net.Interface) (uint32, error) {
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return 0, err
+	}
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok {
+			if ip4 := ipNet.IP.To4(); ip4 != nil {
+				return ipv4ToUint32(ip4)
+			}
+		}
+	}
+	return 0, fmt.Errorf("interface %s has no IPv4 address", iface.Name)
+}
+
 func populateBackendMap(backendMap *ebpf.Map,txPorts *ebpf.Map,backends []BackendConfig,) ([]*net.Interface, error) {
 	seenIfaces := make(map[string]bool)
 	var backendIfaces []*net.Interface
@@ -82,10 +97,15 @@ func populateBackendMap(backendMap *ebpf.Map,txPorts *ebpf.Map,backends []Backen
 		if len(iface.HardwareAddr) != 6 {
 			return nil, fmt.Errorf("backend %d interface %s has invalid MAC length %d", backend.ID, backend.Interface, len(iface.HardwareAddr))
 		}
+		lbIP, err := interfaceIPv4(iface)
+		if err != nil {
+			return nil, fmt.Errorf("backend %d LB IP: %w", backend.ID, err)
+		}
 		value := backendValue{
 			IP:      ipValue,
 			Port:    portToNetworkOrder(backend.Port),
 			Ifindex: uint32(iface.Index),
+			LBIP:    lbIP,
 		}
 		copy(value.MAC[:], mac)
 		copy(value.LBMAC[:], iface.HardwareAddr)
@@ -194,43 +214,52 @@ func syncBackendHealth(healthMap *ebpf.Map, all, healthy []health.Target) error 
 	return nil
 }
 
-func loadKernelConfig(path string, objs *xdpObjects, clientIface *net.Interface) ([]*net.Interface, []health.Target, error) {
-	if err := validateMapStructLayouts(); err != nil {
-		return nil, nil, err
-	}
-	cfg, err := loadConfig(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	backendIfaces, err := populateBackendMap(objs.BackendMap, objs.TxPorts, cfg.Backends)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := populateVIPMap(objs.VipMap, cfg.VIPs); err != nil {
-		return nil, nil, err
-	}
-	if err := populateClientReturnConfig(objs, clientIface); err != nil {
-		return nil, nil, err
-	}
-
-	targets := make([]health.Target, 0, len(cfg.Backends))
-	for _, b := range cfg.Backends {
+func targetsFromBackends(backends []BackendConfig) []health.Target {
+	targets := make([]health.Target, 0, len(backends))
+	for _, b := range backends {
 		targets = append(targets, health.Target{
 			ID:   b.ID,
 			Name: fmt.Sprintf("backend-%d-%s:%d", b.ID, b.IP, b.Port),
 			URL:  fmt.Sprintf("http://%s:%d/health", b.IP, b.Port),
 		})
 	}
+	return targets
+}
+
+func loadKernelConfig(path string, objs *xdpObjects, clientIface *net.Interface, lbMode uint32) (*Config, []*net.Interface, []health.Target, error) {
+	if err := validateMapStructLayouts(); err != nil {
+		return nil, nil, nil, err
+	}
+	zero := uint32(0)
+	if err := objs.LbModeMap.Update(&zero, &lbMode, ebpf.UpdateAny); err != nil {
+		return nil, nil, nil, fmt.Errorf("update lb_mode_map: %w", err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	backendIfaces, err := populateBackendMap(objs.BackendMap, objs.TxPorts, cfg.Backends)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := populateVIPMap(objs.VipMap, cfg.VIPs); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := populateClientReturnConfig(objs, clientIface); err != nil {
+		return nil, nil, nil, err
+	}
+
+	targets := targetsFromBackends(cfg.Backends)
 	if err := syncBackendHealth(objs.BackendHealth, targets, targets); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	slotIDs, err := buildMaglevSlotIDs(targets)
 	if err != nil {
-		return nil, nil, fmt.Errorf("build Maglev table: %w", err)
+		return nil, nil, nil, fmt.Errorf("build Maglev table: %w", err)
 	}
 	if err := controlplane.InitializeMaglev(objs.MaglevA, objs.ActiveTableIdx, slotIDs); err != nil {
-		return nil, nil, fmt.Errorf("initialize Maglev kernel maps: %w", err)
+		return nil, nil, nil, fmt.Errorf("initialize Maglev kernel maps: %w", err)
 	}
 
-	return backendIfaces, targets, nil
+	return cfg, backendIfaces, targets, nil
 }

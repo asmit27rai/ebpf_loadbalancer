@@ -10,6 +10,8 @@ import (
 const (
 	maxBackends  = 255
 	clientTxSlot = 255
+	lbModeNAT uint32 = 0
+	lbModeDSR uint32 = 1
 )
 
 type vipKey struct {
@@ -31,6 +33,7 @@ type backendValue struct {
 	Ifindex uint32
 	LBMAC [6]byte
 	Reserved uint16
+	LBIP uint32
 }
 
 type macValue struct {
@@ -60,14 +63,17 @@ func validateMapStructLayouts() error {
 	if unsafe.Sizeof(vipMeta{}) != 8 {
 		return fmt.Errorf("vipMeta size mismatch: got %d, want 8", unsafe.Sizeof(vipMeta{}))
 	}
-	if unsafe.Sizeof(backendValue{}) != 24 {
-		return fmt.Errorf("backendValue size mismatch: got %d, want 24", unsafe.Sizeof(backendValue{}))
+	if unsafe.Sizeof(backendValue{}) != 28 {
+		return fmt.Errorf("backendValue size mismatch: got %d, want 28", unsafe.Sizeof(backendValue{}))
 	}
 	if unsafe.Offsetof(backendValue{}.Ifindex) != 12 {
 		return fmt.Errorf("backendValue.Ifindex offset mismatch: got %d, want 12", unsafe.Offsetof(backendValue{}.Ifindex))
 	}
 	if unsafe.Offsetof(backendValue{}.LBMAC) != 16 {
 		return fmt.Errorf("backendValue.LBMAC offset mismatch: got %d, want 16", unsafe.Offsetof(backendValue{}.LBMAC))
+	}
+	if unsafe.Offsetof(backendValue{}.LBIP) != 24 {
+		return fmt.Errorf("backendValue.LBIP offset mismatch: got %d, want 24", unsafe.Offsetof(backendValue{}.LBIP))
 	}
 	if unsafe.Sizeof(macValue{}) != 6 {
 		return fmt.Errorf("macValue size mismatch: got %d, want 6", unsafe.Sizeof(macValue{}))
