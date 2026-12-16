@@ -20,19 +20,19 @@ type AdminServer struct {
 	cfg *Config
 	configPath string
 	lbMode string
-	cpuCount int
+	metricsReader *MetricsReader
 	prom *metrics.PromCollector
 	obs *metrics.Observer
 }
 
-func NewAdminServer(objs *xdpObjects,checker *health.Checker,cfg *Config,configPath, lbMode string,cpuCount int,prom *metrics.PromCollector,obs *metrics.Observer) *AdminServer {
+func NewAdminServer(objs *xdpObjects,checker *health.Checker,cfg *Config,configPath, lbMode string,metricsReader *MetricsReader, prom *metrics.PromCollector, obs *metrics.Observer) *AdminServer {
 	return &AdminServer{
 		objs: objs,
 		checker: checker,
 		cfg: cfg,
 		configPath: configPath,
 		lbMode: lbMode,
-		cpuCount: cpuCount,
+		metricsReader: metricsReader,
 		prom: prom,
 		obs: obs,
 	}
@@ -289,7 +289,7 @@ func (a *AdminServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	snap := metrics.ScrapeSnapshot{
 		ConntrackByState: map[string]int{"new": 0, "established": 0, "closing": 0, "closed": 0},
 	}
-	if xdpSnap, err := readSnapshot(a.objs.ActionStats, a.cpuCount); err == nil {
+	if xdpSnap, err := a.metricsReader.ReadSnapshot(); err == nil {
 		for i := 0; i < ActionCount; i++ {
 			snap.Actions = append(snap.Actions, metrics.ActionStat{
 				Action: actionNames[i],

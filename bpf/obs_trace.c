@@ -52,12 +52,6 @@ static __always_inline void count_drop(void) {
         *cnt += 1;
 }
 
-static __always_inline __u32 bytes_to_u32(const __u8 addr[4]) {
-    __u32 out = 0;
-    __builtin_memcpy(&out, addr, 4);
-    return out;
-}
-
 SEC("tracepoint/tcp/tcp_retransmit_skb")
 int trace_tcp_retransmit(struct trace_event_raw_tcp_retransmit_skb *ctx) {
     if (ctx->family != AF_INET) return 0;
@@ -68,8 +62,8 @@ int trace_tcp_retransmit(struct trace_event_raw_tcp_retransmit_skb *ctx) {
     }
     ev->timestamp_ns = bpf_ktime_get_ns();
     ev->latency_ns = 0;
-    ev->src_ip = bytes_to_u32(ctx->saddr);
-    ev->dst_ip = bytes_to_u32(ctx->daddr);
+    bpf_probe_read_kernel(&ev->src_ip, sizeof(ev->src_ip), ctx->saddr);
+    bpf_probe_read_kernel(&ev->dst_ip, sizeof(ev->dst_ip), ctx->daddr);
     ev->backend_id = 0xFFFFFFFFU;
     ev->src_port = ctx->sport;
     ev->dst_port = ctx->dport;
@@ -112,8 +106,8 @@ int trace_inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
     }
     ev->timestamp_ns = now;
     ev->latency_ns = rtt_ns;
-    ev->src_ip = bytes_to_u32(ctx->saddr);
-    ev->dst_ip = bytes_to_u32(ctx->daddr);
+    bpf_probe_read_kernel(&ev->src_ip, sizeof(ev->src_ip), ctx->saddr);
+    bpf_probe_read_kernel(&ev->dst_ip, sizeof(ev->dst_ip), ctx->daddr);
     ev->backend_id = 0xFFFFFFFFU;
     ev->src_port = ctx->sport;
     ev->dst_port = ctx->dport;

@@ -7,7 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
+	"net/netip"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 	"github.com/cilium/ebpf"
@@ -55,6 +56,8 @@ type Observer struct {
 	links []link.Link
 	reader *ringbuf.Reader
 	backendByIP map[string]int
+	dropMu sync.Mutex
+	dropBuf []uint64
 	userspaceDropped atomic.Uint64
 }
 
@@ -88,11 +91,16 @@ func StartObserver(backendByIP map[string]int) (*Observer, error) {
 		_ = objs.Close()
 		return nil, fmt.Errorf("open ringbuf reader: %w", err)
 	}
+	cpus, err := ebpf.PossibleCPU()
+	if err != nil {
+		cpus = 1
+	}
 	return &Observer{
 		objs:        objs,
 		links:       []link.Link{tpRetrans, tpState},
 		reader:      rd,
 		backendByIP: backendByIP,
+		dropBuf:     make([]uint64, cpus),
 	}, nil
 }
 
@@ -110,16 +118,18 @@ func (o *Observer) Run(ctx context.Context, handler func(NetEvent)) {
 		}
 	}()
 	defer close(queue)
+	var rec ringbuf.Record
+	const minSampleLen = int(unsafe.Sizeof(rawNetEvent{}))
+
 	for {
-		rec, err := o.reader.Read()
-		if err != nil {
+		if err := o.reader.ReadInto(&rec); err != nil {
 			if errors.Is(err, ringbuf.ErrClosed) || ctx.Err() != nil {
 				return
 			}
 			log.Printf("ringbuf read error: %v", err)
 			continue
 		}
-		if len(rec.RawSample) < int(unsafe.Sizeof(rawNetEvent{})) {
+		if len(rec.RawSample) < minSampleLen {
 			continue
 		}
 		raw := (*rawNetEvent)(unsafe.Pointer(&rec.RawSample[0]))
@@ -137,17 +147,14 @@ func (o *Observer) UserspaceDropped() uint64 {
 }
 
 func (o *Observer) KernelDropped() uint64 {
-	cpus, err := ebpf.PossibleCPU()
-	if err != nil {
-		return 0
-	}
-	vals := make([]uint64, cpus)
+	o.dropMu.Lock()
+	defer o.dropMu.Unlock()
 	zero := uint32(0)
-	if err := o.objs.ObsDropped.Lookup(&zero, &vals); err != nil {
+	if err := o.objs.ObsDropped.Lookup(&zero, &o.dropBuf); err != nil {
 		return 0
 	}
 	var total uint64
-	for _, v := range vals {
+	for _, v := range o.dropBuf {
 		total += v
 	}
 	return total
@@ -205,7 +212,7 @@ func PrintJSON(ev NetEvent) {
 func u32ToIPv4(v uint32) string {
 	var buf [4]byte
 	binary.NativeEndian.PutUint32(buf[:], v)
-	return net.IP(buf[:]).String()
+	return netip.AddrFrom4(buf).String()
 }
 
 func eventTypeName(t uint8) string {
